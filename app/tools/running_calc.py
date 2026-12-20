@@ -2,13 +2,21 @@
 
 from collections.abc import Sequence
 from datetime import timedelta
-from math import isfinite
+from math import floor, isclose, isfinite
+import unicodedata
 
 from app.models import (
     AlerteSante,
+    EvaluationRetour,
+    PlanificationVolume,
     PlageAllure,
     RecordRecent,
+    RepartitionVolume,
+    ResultatAdaptation,
+    RetourSeance,
     Seance,
+    SemaineEntrainement,
+    StatutSeance,
     TypeSeance,
     TypeSemaine,
     VerificationProgression,
@@ -27,6 +35,14 @@ _SEMAINES_ASSIMILEES = {
 }
 _TERMES_SANTE = ("douleur", "blessure", "entorse", "tendinite", "fracture")
 _PREFIXES_NEGATION = ("pas de ", "aucune ", "sans ")
+_TERMES_FATIGUE = ("fatigue", "epuisement", "courbature", "tres lourd")
+_POIDS_SEANCES = {
+    TypeSeance.FOOTING: 1.0,
+    TypeSeance.FRACTIONNE: 0.9,
+    TypeSeance.ALLURE_SPECIFIQUE: 0.9,
+    TypeSeance.SORTIE_LONGUE: 1.4,
+    TypeSeance.RECUPERATION: 0.8,
+}
 
 
 def _plage_depuis_vma(vma_kmh: float, fraction_min: float, fraction_max: float) -> PlageAllure:
@@ -68,6 +84,80 @@ def calculer_volume_hebdomadaire(seances: Sequence[Seance]) -> float:
     return round(sum(seance.distance_km for seance in seances), 2)
 
 
+def calculer_volume_cible(
+    volume_base_km: float,
+    volume_precedent_km: float,
+    numero_semaine: int,
+    nombre_semaines: int,
+    fraction_semaine: float = 1,
+) -> PlanificationVolume:
+    """Set a gradual weekly target with periodic recovery and a final taper."""
+    volumes = (volume_base_km, volume_precedent_km)
+    if not all(isfinite(volume) and volume > 0 for volume in volumes):
+        raise ValueError("Les volumes de base et precedent doivent etre positifs.")
+    if not isfinite(fraction_semaine) or not 0 < fraction_semaine <= 1:
+        raise ValueError("La fraction de semaine doit etre comprise entre 0 et 1.")
+    if nombre_semaines < 1 or not 1 <= numero_semaine <= nombre_semaines:
+        raise ValueError("Le numero de semaine doit etre compris dans le plan.")
+
+    if numero_semaine == 1:
+        volume_cible = volume_base_km
+        type_semaine = TypeSemaine.STANDARD
+    elif nombre_semaines >= 2 and numero_semaine == nombre_semaines:
+        volume_cible = volume_precedent_km * 0.65
+        type_semaine = TypeSemaine.AFFUTAGE
+    elif nombre_semaines >= 3 and numero_semaine == nombre_semaines - 1:
+        volume_cible = volume_precedent_km * 0.8
+        type_semaine = TypeSemaine.AFFUTAGE
+    elif numero_semaine % 4 == 0:
+        volume_cible = volume_precedent_km * 0.8
+        type_semaine = TypeSemaine.ASSIMILATION
+    else:
+        volume_cible = volume_precedent_km * 1.1
+        type_semaine = TypeSemaine.STANDARD
+
+    volume_cible *= fraction_semaine
+    if volume_cible > volume_precedent_km and type_semaine == TypeSemaine.STANDARD:
+        plafond_km = floor(volume_precedent_km * 1.1 * 100 + 1e-9) / 100
+        volume_cible = min(round(volume_cible, 2), plafond_km)
+    else:
+        volume_cible = round(volume_cible, 2)
+    progression = verifier_progression_volume(
+        volume_precedent_km,
+        volume_cible,
+        type_semaine=type_semaine,
+    )
+    if not progression.autorisee:
+        raise ValueError("La progression de volume depasse le plafond autorise.")
+    return PlanificationVolume(
+        volume_km=round(volume_cible, 2),
+        type_semaine=type_semaine,
+        progression=progression,
+    )
+
+
+def repartir_volume(
+    volume_km: float,
+    types_seances: Sequence[TypeSeance],
+) -> RepartitionVolume:
+    """Allocate distances by session type without exceeding the target volume."""
+    if not isfinite(volume_km) or volume_km <= 0:
+        raise ValueError("Le volume hebdomadaire doit etre positif et fini.")
+    if not types_seances:
+        raise ValueError("Au moins une seance est necessaire pour repartir le volume.")
+
+    poids = [_POIDS_SEANCES[type_seance] for type_seance in types_seances]
+    poids_total = sum(poids)
+    distances = [
+        floor(volume_km * poids_seance / poids_total * 10 + 1e-9) / 10
+        for poids_seance in poids[:-1]
+    ]
+    distances.append(floor((volume_km - sum(distances)) * 10 + 1e-9) / 10)
+    if any(distance <= 0 for distance in distances):
+        raise ValueError("Le volume est trop faible pour cette repartition.")
+    return RepartitionVolume(distances_km=distances)
+
+
 def verifier_progression_volume(
     volume_precedent_km: float,
     volume_suivant_km: float,
@@ -89,7 +179,12 @@ def verifier_progression_volume(
         augmentation_pct = (
             (volume_suivant_km - volume_precedent_km) / volume_precedent_km
         ) * 100
-        depasse_plafond = augmentation_pct > 10
+        plafond_km = volume_precedent_km * 1.1
+        depasse_plafond = volume_suivant_km > plafond_km and not isclose(
+            volume_suivant_km,
+            plafond_km,
+            abs_tol=1e-9,
+        )
 
     validation_requise = (
         depasse_plafond and type_semaine not in _SEMAINES_ASSIMILEES
@@ -120,7 +215,7 @@ def verifier_recuperation(seances: Sequence[Seance]) -> VerificationRecuperation
 
 def detecter_alerte_sante(note: str) -> AlerteSante:
     """Flag unnegated French pain or injury terms for a cautious response."""
-    normalized = " ".join(note.casefold().split())
+    normalized = _normaliser(note)
     signal_detecte = any(
         terme in normalized
         and not any(f"{prefix}{terme}" in normalized for prefix in _PREFIXES_NEGATION)
@@ -130,4 +225,92 @@ def detecter_alerte_sante(note: str) -> AlerteSante:
         signal_detecte=signal_detecte,
         reduire_ou_arreter=signal_detecte,
         consulter_professionnel=signal_detecte,
+    )
+
+
+def evaluer_retour(
+    retour: RetourSeance | None,
+    note_supplementaire: str,
+    historique_rpe: Sequence[int],
+) -> EvaluationRetour:
+    """Identify pain and fatigue from the current note and recent RPEs."""
+    note = note_supplementaire
+    rpe_actuel: int | None = None
+    if retour is not None:
+        note = f"{note} {retour.note_libre}"
+        rpe_actuel = retour.rpe
+
+    normalized = _normaliser(note)
+    rpe_recents = [*historique_rpe, *([rpe_actuel] if rpe_actuel is not None else [])]
+    return EvaluationRetour(
+        alerte_sante=detecter_alerte_sante(note),
+        fatigue_detectee=(
+            any(terme in normalized for terme in _TERMES_FATIGUE)
+            or (rpe_actuel is not None and rpe_actuel >= 8)
+        ),
+        fatigue_repetee=sum(rpe >= 9 for rpe in rpe_recents) >= 2,
+    )
+
+
+def adapter_semaine(
+    semaine: SemaineEntrainement,
+    retour: RetourSeance | None,
+    note_supplementaire: str,
+    historique_rpe: Sequence[int],
+) -> ResultatAdaptation:
+    """Apply a session result and conservatively adapt the remaining week."""
+    evaluation = evaluer_retour(retour, note_supplementaire, historique_rpe)
+    if retour is None and not (
+        evaluation.alerte_sante.signal_detecte or evaluation.fatigue_detectee
+    ):
+        raise ValueError("Un retour de seance ou un signal de fatigue/douleur est requis.")
+
+    sessions = [session.model_copy(deep=True) for session in semaine.seances]
+    date_cible = None
+    if retour is not None:
+        cible = next(
+            (seance for seance in sessions if seance.date.isoformat() == retour.seance_id),
+            None,
+        )
+        if cible is None:
+            raise ValueError("La seance du retour est introuvable dans la semaine.")
+        date_cible = cible.date
+        if retour.statut == StatutSeance.SAUTEE:
+            sessions.remove(cible)
+        elif retour.statut == StatutSeance.RACCOURCIE:
+            distance = retour.distance_realisee_km
+            cible.distance_km = round(
+                min(cible.distance_km, distance)
+                if distance is not None and distance > 0
+                else cible.distance_km * 0.5,
+                1,
+            )
+
+    updated: list[Seance] = []
+    for session in sessions:
+        if date_cible is not None and session.date <= date_cible:
+            updated.append(session)
+            continue
+        if evaluation.alerte_sante.signal_detecte:
+            session.distance_km = round(session.distance_km * 0.5, 1)
+            session.type_seance = TypeSeance.RECUPERATION
+            session.description = "Recuperation adaptee; arreter si la douleur persiste."
+        elif evaluation.fatigue_detectee:
+            facteur = 0.7 if evaluation.fatigue_repetee else 0.8
+            session.distance_km = round(session.distance_km * facteur, 1)
+            if session.type_seance in _SEANCES_INTENSES:
+                session.type_seance = TypeSeance.RECUPERATION
+            session.description = "Seance allegee en raison de la fatigue."
+        updated.append(session)
+
+    result_week = semaine.model_copy(update={"seances": updated}, deep=True)
+    if not verifier_recuperation(result_week.seances).autorisee:
+        raise ValueError("L'adaptation laisse deux seances intenses consecutives.")
+    return ResultatAdaptation(semaine=result_week, evaluation=evaluation)
+
+
+def _normaliser(texte: str) -> str:
+    texte_sans_accents = unicodedata.normalize("NFKD", texte.casefold())
+    return " ".join(
+        "".join(caractere for caractere in texte_sans_accents if not unicodedata.combining(caractere)).split()
     )

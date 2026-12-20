@@ -105,13 +105,16 @@ class SemaineEntrainement(Modele):
 
     numero: int = Field(ge=1)
     type_semaine: TypeSemaine = TypeSemaine.STANDARD
-    seances: list[Seance] = Field(min_length=1)
+    seances: list[Seance] = Field(default_factory=list)
 
 
 class RetourSeance(Modele):
     """Runner feedback after a planned session."""
 
-    seance_id: str = Field(min_length=1)
+    seance_id: str = Field(
+        min_length=1,
+        description="Date de la seance au format ISO (AAAA-MM-JJ).",
+    )
     statut: StatutSeance
     rpe: int = Field(ge=1, le=10)
     distance_realisee_km: float | None = Field(
@@ -166,3 +169,32 @@ class AlerteSante(Modele):
     signal_detecte: bool
     reduire_ou_arreter: bool
     consulter_professionnel: bool
+
+
+class PlanificationVolume(Modele):
+    """Target training load and the progression check for one week."""
+
+    volume_km: float = Field(gt=0, allow_inf_nan=False)
+    type_semaine: TypeSemaine
+    progression: VerificationProgression
+
+
+class RepartitionVolume(Modele):
+    """Per-session distances bounded by a target weekly volume."""
+
+    distances_km: list[float] = Field(min_length=1)
+
+
+class EvaluationRetour(Modele):
+    """Deterministic fatigue and health assessment of training feedback."""
+
+    alerte_sante: AlerteSante
+    fatigue_detectee: bool
+    fatigue_repetee: bool
+
+
+class ResultatAdaptation(Modele):
+    """Updated week and safety assessment after applying feedback."""
+
+    semaine: SemaineEntrainement
+    evaluation: EvaluationRetour

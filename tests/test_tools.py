@@ -4,13 +4,23 @@ from datetime import date
 
 import pytest
 
-from app.models import RecordRecent, Seance, TypeSeance, TypeSemaine
+from app.models import (
+    RecordRecent,
+    RetourSeance,
+    Seance,
+    SemaineEntrainement,
+    StatutSeance,
+    TypeSeance,
+    TypeSemaine,
+)
 from app.tools.running_calc import (
+    adapter_semaine,
     calculer_allures,
     calculer_allures_depuis_record,
     calculer_volume_hebdomadaire,
     calculer_vma_depuis_record,
     detecter_alerte_sante,
+    repartir_volume,
     verifier_progression_volume,
     verifier_recuperation,
 )
@@ -50,6 +60,15 @@ def test_calculer_volume_hebdomadaire_somme_les_distances() -> None:
     assert calculer_volume_hebdomadaire(seances) == 14.5
 
 
+def test_repartition_ne_depasse_pas_le_volume_cible() -> None:
+    repartition = repartir_volume(
+        19.99,
+        [TypeSeance.FOOTING, TypeSeance.FRACTIONNE, TypeSeance.SORTIE_LONGUE],
+    )
+
+    assert sum(repartition.distances_km) <= 19.99
+
+
 def test_progression_superieure_a_dix_pourcent_requiert_validation() -> None:
     result = verifier_progression_volume(30, 34)
 
@@ -60,6 +79,13 @@ def test_progression_superieure_a_dix_pourcent_requiert_validation() -> None:
     approved = verifier_progression_volume(30, 34, validation_explicite=True)
     assert approved.autorisee
     assert not approved.validation_requise
+
+
+def test_progression_exactement_dix_pourcent_est_autorisee() -> None:
+    result = verifier_progression_volume(18, 19.8)
+
+    assert result.autorisee
+    assert not result.validation_requise
 
 
 def test_semaine_d_assimilation_exemptee_du_plafond() -> None:
@@ -94,6 +120,22 @@ def test_alerte_sante_recommande_reduction_et_avis_medical() -> None:
     assert alert.reduire_ou_arreter
     assert alert.consulter_professionnel
     assert not no_alert.signal_detecte
+
+
+def test_adaptation_ne_modifie_pas_la_semaine_source() -> None:
+    seance = _seance(date(2026, 1, 5), TypeSeance.FOOTING, 6)
+    semaine = SemaineEntrainement(numero=1, seances=[seance])
+    retour = RetourSeance(
+        seance_id="2026-01-05",
+        statut=StatutSeance.RACCOURCIE,
+        rpe=5,
+        distance_realisee_km=3,
+    )
+
+    adaptation = adapter_semaine(semaine, retour, "", [])
+
+    assert semaine.seances[0].distance_km == 6
+    assert adaptation.semaine.seances[0].distance_km == 3
 
 
 def _seance(jour: date, type_seance: TypeSeance, distance_km: float) -> Seance:
