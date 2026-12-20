@@ -32,3 +32,8 @@ app/
 tests/
   test_tools.py    # Tests unitaires sur les calculs et règles métier
   test_api.py      # Tests d'intégration légers sur les endpoints (à ajouter en phase 2)
+
+## Workflow Git & branches
+- Ne jamais commiter directement sur `main` pour les tâches de développement.
+- Toujours travailler sur une branche dédiée nommée avec un préfixe clair : `feat/<nom>`, `fix/<nom>` ou `chore/<nom>` (ex. `feat/init-skeleton`).
+- Ouvrir une Pull Request ciblée sur `main` une fois la tâche terminée, sans toucher à des fichiers hors périmètre.
