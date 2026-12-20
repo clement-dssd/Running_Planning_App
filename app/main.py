@@ -1,0 +1,268 @@
+"""FastAPI application for running-plan creation and session feedback."""
+
+import sqlite3
+from collections.abc import Callable
+from datetime import date
+from typing import Annotated
+
+from fastapi import Depends, FastAPI, HTTPException, Request, status
+from pydantic import Field
+
+from app.agent import AgentState, ReponseAgent, executer_agent
+from app.models import Modele, Plan, ProfilCoureur, RetourSeance, SemaineEntrainement
+from app.storage import SQLiteStorage
+
+AgentRunner = Callable[[AgentState], AgentState]
+
+
+class CreationPlanRequest(Modele):
+    """Validated options for starting an initial training plan."""
+
+    profil: ProfilCoureur
+    date_debut: date = Field(default_factory=date.today)
+    volume_base_hebdomadaire_km: float = Field(
+        default=15,
+        gt=0,
+        allow_inf_nan=False,
+    )
+    message_utilisateur: str = Field(default="", max_length=2000)
+
+
+class PlanCourantResponse(Modele):
+    """Persisted plan and its current active week."""
+
+    plan: Plan
+    semaine_courante: SemaineEntrainement | None
+
+
+class HealthResponse(Modele):
+    """API and persistence readiness."""
+
+    status: str
+    storage: str
+
+
+def _get_storage(request: Request) -> SQLiteStorage:
+    """Resolve the configured storage instance lazily."""
+    storage = request.app.state.storage
+    if storage is None:
+        try:
+            storage = SQLiteStorage.from_environment()
+        except (OSError, sqlite3.Error) as error:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Le stockage SQLite est indisponible.",
+            ) from error
+        request.app.state.storage = storage
+    return storage
+
+
+def _get_agent_runner(request: Request) -> AgentRunner:
+    return request.app.state.agent_runner
+
+
+def _run_and_persist(
+    state: AgentState,
+    storage: SQLiteStorage,
+    agent_runner: AgentRunner,
+) -> AgentState:
+    """Invoke the planning graph and persist its validated result."""
+    try:
+        updated_state = agent_runner(state)
+    except ValueError as error:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(error),
+        ) from error
+    except (TimeoutError, ConnectionError, RuntimeError) as error:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Le service de planification est temporairement indisponible.",
+        ) from error
+
+    try:
+        storage.save_agent_state(updated_state)
+    except ValueError as error:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(error),
+        ) from error
+    except (OSError, sqlite3.Error) as error:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Impossible de sauvegarder l'etat du plan.",
+        ) from error
+    return updated_state
+
+
+def create_app(
+    storage: SQLiteStorage | None = None,
+    agent_runner: AgentRunner | None = None,
+) -> FastAPI:
+    """Create the API with optional storage and agent overrides for tests."""
+    application = FastAPI(
+        title="Running Plan API",
+        version="0.1.0",
+        description="API de generation et d'adaptation de plans de course.",
+    )
+    application.state.storage = storage
+    application.state.agent_runner = agent_runner or executer_agent
+
+    @application.get("/health", response_model=HealthResponse, tags=["health"])
+    def health(
+        repository: Annotated[SQLiteStorage, Depends(_get_storage)],
+    ) -> HealthResponse:
+        try:
+            repository.get_profile()
+        except (OSError, sqlite3.Error) as error:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Le stockage SQLite est indisponible.",
+            ) from error
+        return HealthResponse(status="ok", storage="ok")
+
+    @application.post(
+        "/plans",
+        response_model=ReponseAgent,
+        status_code=status.HTTP_201_CREATED,
+        tags=["plans"],
+    )
+    def create_plan(
+        payload: CreationPlanRequest,
+        repository: Annotated[SQLiteStorage, Depends(_get_storage)],
+        runner: Annotated[AgentRunner, Depends(_get_agent_runner)],
+    ) -> ReponseAgent:
+        initial_state = AgentState(
+            profil=payload.profil,
+            date_debut=payload.date_debut,
+            volume_base_hebdomadaire_km=payload.volume_base_hebdomadaire_km,
+            message_utilisateur=payload.message_utilisateur,
+        )
+        result = _run_and_persist(initial_state, repository, runner)
+        if result.plan is None or result.reponse is None:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="L'agent n'a pas retourne de plan exploitable.",
+            )
+        return result.reponse
+
+    @application.get(
+        "/profile",
+        response_model=ProfilCoureur,
+        tags=["profile"],
+    )
+    def get_profile(
+        repository: Annotated[SQLiteStorage, Depends(_get_storage)],
+    ) -> ProfilCoureur:
+        try:
+            profile = repository.get_profile()
+        except (OSError, sqlite3.Error) as error:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Le stockage SQLite est indisponible.",
+            ) from error
+        if profile is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Aucun profil coureur n'est enregistre.",
+            )
+        return profile
+
+    @application.get(
+        "/plans/current",
+        response_model=PlanCourantResponse,
+        tags=["plans"],
+    )
+    def get_current_plan(
+        repository: Annotated[SQLiteStorage, Depends(_get_storage)],
+    ) -> PlanCourantResponse:
+        try:
+            plan = repository.get_plan()
+            current_week = repository.get_current_week()
+        except (OSError, sqlite3.Error) as error:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Le stockage SQLite est indisponible.",
+            ) from error
+        if plan is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Aucun plan d'entrainement n'est enregistre.",
+            )
+        return PlanCourantResponse(plan=plan, semaine_courante=current_week)
+
+    @application.post(
+        "/feedback",
+        response_model=ReponseAgent,
+        tags=["feedback"],
+    )
+    def submit_feedback(
+        payload: RetourSeance,
+        repository: Annotated[SQLiteStorage, Depends(_get_storage)],
+        runner: Annotated[AgentRunner, Depends(_get_agent_runner)],
+    ) -> ReponseAgent:
+        try:
+            state = repository.load_agent_state()
+        except (OSError, sqlite3.Error) as error:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Le stockage SQLite est indisponible.",
+            ) from error
+        if state is None or state.plan is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Aucun plan n'est disponible pour ce retour de seance.",
+            )
+
+        updated_state = state.model_copy(
+            update={
+                "retour_seance": payload,
+                "message_utilisateur": "",
+                "reponse": None,
+            },
+            deep=True,
+        )
+        result = _run_and_persist(updated_state, repository, runner)
+        if result.reponse is None:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="L'agent n'a pas retourne de reponse exploitable.",
+            )
+        return result.reponse
+
+    @application.get(
+        "/feedback",
+        response_model=list[RetourSeance],
+        tags=["feedback"],
+    )
+    def list_feedback(
+        repository: Annotated[SQLiteStorage, Depends(_get_storage)],
+    ) -> list[RetourSeance]:
+        try:
+            return repository.list_feedback()
+        except (OSError, sqlite3.Error) as error:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Le stockage SQLite est indisponible.",
+            ) from error
+
+    @application.get(
+        "/adaptations",
+        response_model=list[ReponseAgent],
+        tags=["plans"],
+    )
+    def list_adaptations(
+        repository: Annotated[SQLiteStorage, Depends(_get_storage)],
+    ) -> list[ReponseAgent]:
+        try:
+            return repository.list_adaptations()
+        except (OSError, sqlite3.Error) as error:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Le stockage SQLite est indisponible.",
+            ) from error
+
+    return application
+
+
+app = create_app()
