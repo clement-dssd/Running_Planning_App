@@ -1,1 +1,37 @@
 # Running_Planning_App
+
+## Déploiement sur Railway
+
+L'application est déployée depuis le `Dockerfile` à la racine. Elle écoute sur le
+port `PORT` fourni automatiquement par Railway, avec un repli local sur `8000`.
+L'endpoint de vérification de santé est `/health`.
+
+1. Crée un projet Railway et déploie ce dépôt depuis GitHub. Railway détecte et
+   construit le `Dockerfile` à la racine.
+2. Dans le service de l'application, ajoute un **Volume** et définis son point de
+   montage sur `/data`. Attache le volume au service qui exécute l'API.
+3. Dans les variables du service, configure :
+
+   | Variable | Valeur |
+   | --- | --- |
+   | `DATABASE_PATH` | `/data/running_coach.db` |
+   | `LLM_PROVIDER` | `google_genai` |
+   | `LLM_MODEL` | `gemini-2.5-flash-lite` |
+   | `GEMINI_API_KEY` | Ta clé Gemini, enregistrée comme variable secrète |
+
+   Railway injecte `PORT`; ne le définis pas manuellement. Le chemin de la base
+   doit rester sous `/data`, sinon SQLite écrira dans le système de fichiers
+   éphémère du conteneur et les données ne survivront pas à un redéploiement.
+   L'application crée automatiquement le répertoire parent du fichier SQLite.
+4. Configure le health check du service sur `/health`, puis déploie. Après le
+   démarrage, l'API et sa documentation sont accessibles sur le domaine Railway
+   du service, à `/docs`.
+
+### Développement local
+
+Copie `.env.example` vers `.env` et utilise le chemin local fourni
+(`./data/running_coach.db`). Pour lancer sans Docker :
+
+```bash
+uvicorn app.main:app --host 0.0.0.0 --port 8000
+```
