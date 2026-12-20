@@ -1,0 +1,248 @@
+"""FastAPI endpoint tests with a temporary SQLite database and fake agent."""
+
+from collections.abc import Iterator
+from datetime import date
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.agent import ActionAgent, AgentState, ReponseAgent
+from app.main import create_app
+from app.models import (
+    DistanceObjectif,
+    JourSemaine,
+    Plan,
+    ProfilCoureur,
+    Seance,
+    SemaineEntrainement,
+    StatutSeance,
+    TypeSeance,
+)
+from app.storage import SQLiteStorage
+from app.tools.running_calc import adapter_semaine
+
+
+def _profile() -> ProfilCoureur:
+    return ProfilCoureur(
+        objectif=DistanceObjectif.DIX_KM,
+        nombre_semaines=2,
+        vma_kmh=14,
+        seances_par_semaine=2,
+        jours_preferes=[JourSemaine.LUNDI, JourSemaine.MERCREDI],
+    )
+
+
+def _plan(profile: ProfilCoureur) -> Plan:
+    return Plan(
+        profil=profile,
+        semaines=[
+            SemaineEntrainement(
+                numero=1,
+                seances=[
+                    Seance(
+                        date=date(2026, 1, 5),
+                        type_seance=TypeSeance.FOOTING,
+                        distance_km=5,
+                        description="Footing facile",
+                    ),
+                    Seance(
+                        date=date(2026, 1, 7),
+                        type_seance=TypeSeance.FRACTIONNE,
+                        distance_km=6,
+                        description="Fractionne",
+                    ),
+                ],
+            ),
+            SemaineEntrainement(
+                numero=2,
+                seances=[
+                    Seance(
+                        date=date(2026, 1, 12),
+                        type_seance=TypeSeance.FOOTING,
+                        distance_km=5,
+                        description="Footing facile",
+                    ),
+                    Seance(
+                        date=date(2026, 1, 14),
+                        type_seance=TypeSeance.SORTIE_LONGUE,
+                        distance_km=7,
+                        description="Sortie longue",
+                    ),
+                ],
+            ),
+        ],
+    )
+
+
+@pytest.fixture
+def client(tmp_path: Path) -> Iterator[TestClient]:
+    storage = SQLiteStorage(tmp_path / "api.db")
+
+    def fake_agent(state: AgentState) -> AgentState:
+        plan = state.plan or _plan(state.profil)
+        if state.retour_seance is None:
+            week = plan.semaines[0]
+            response = ReponseAgent(
+                action=ActionAgent.PLAN_GENERE,
+                message="Plan cree.",
+                plan=plan,
+                semaine_courante=week,
+            )
+            return state.model_copy(
+                update={
+                    "plan": plan,
+                    "semaine_courante": week,
+                    "reponse": response,
+                },
+                deep=True,
+            )
+
+        target_week = next(
+            week
+            for week in plan.semaines
+            if any(
+                session.date.isoformat() == state.retour_seance.seance_id
+                for session in week.seances
+            )
+        )
+        adapted = adapter_semaine(
+            target_week,
+            state.retour_seance,
+            state.message_utilisateur,
+            [item.rpe for item in state.historique_retours],
+        ).semaine
+        updated_weeks = [
+            adapted if week.numero == target_week.numero else week
+            for week in plan.semaines
+        ]
+        updated_plan = plan.model_copy(update={"semaines": updated_weeks}, deep=True)
+        history = [*state.historique_retours, state.retour_seance]
+        response = ReponseAgent(
+            action=ActionAgent.SEMAINE_ADAPTEE,
+            message="Semaine adaptee.",
+            plan=updated_plan,
+            semaine_courante=adapted,
+        )
+        return state.model_copy(
+            update={
+                "plan": updated_plan,
+                "semaine_courante": adapted,
+                "historique_retours": history,
+                "reponse": response,
+            },
+            deep=True,
+        )
+
+    with TestClient(create_app(storage=storage, agent_runner=fake_agent)) as test_client:
+        yield test_client
+    storage.close()
+
+
+def test_health_reports_ready_storage(client: TestClient) -> None:
+    response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok", "storage": "ok"}
+
+
+def test_create_plan_persists_profile_and_plan(client: TestClient) -> None:
+    response = client.post(
+        "/plans",
+        json={
+            "profil": _profile().model_dump(mode="json"),
+            "date_debut": "2026-01-05",
+            "volume_base_hebdomadaire_km": 18,
+        },
+    )
+
+    assert response.status_code == 201
+    assert response.json()["action"] == ActionAgent.PLAN_GENERE.value
+    assert client.get("/profile").json()["objectif"] == "10km"
+    current_plan = client.get("/plans/current").json()
+    assert current_plan["plan"]["profil"]["vma_kmh"] == 14
+    assert current_plan["semaine_courante"]["numero"] == 1
+
+
+def test_feedback_adapts_plan_and_persists_history(client: TestClient) -> None:
+    client.post(
+        "/plans",
+        json={"profil": _profile().model_dump(mode="json"), "date_debut": "2026-01-05"},
+    )
+
+    response = client.post(
+        "/feedback",
+        json={
+            "seance_id": "2026-01-05",
+            "statut": "sautee",
+            "rpe": 5,
+            "note_libre": "",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["action"] == ActionAgent.SEMAINE_ADAPTEE.value
+    assert [item["seance_id"] for item in client.get("/feedback").json()] == [
+        "2026-01-05"
+    ]
+    assert client.get("/plans/current").json()["semaine_courante"]["seances"][0][
+        "date"
+    ] == "2026-01-07"
+    assert len(client.get("/adaptations").json()) == 1
+
+
+def test_feedback_without_plan_returns_not_found(client: TestClient) -> None:
+    response = client.post(
+        "/feedback",
+        json={"seance_id": "2026-01-05", "statut": "faite", "rpe": 5},
+    )
+
+    assert response.status_code == 404
+    assert "Aucun plan" in response.json()["detail"]
+
+
+def test_missing_profile_and_plan_return_not_found(client: TestClient) -> None:
+    assert client.get("/profile").status_code == 404
+    assert client.get("/plans/current").status_code == 404
+
+
+def test_invalid_profile_body_returns_validation_error(client: TestClient) -> None:
+    response = client.post("/plans", json={"profil": {"objectif": "10km"}})
+
+    assert response.status_code == 422
+
+
+def test_agent_business_error_returns_unprocessable_entity(
+    tmp_path: Path,
+) -> None:
+    storage = SQLiteStorage(tmp_path / "error.db")
+
+    def failing_agent(state: AgentState) -> AgentState:
+        raise ValueError("Planning impossible")
+
+    with TestClient(create_app(storage, failing_agent)) as test_client:
+        response = test_client.post(
+            "/plans",
+            json={"profil": _profile().model_dump(mode="json")},
+        )
+
+    assert response.status_code == 422
+    assert response.json()["detail"] == "Planning impossible"
+    storage.close()
+
+
+def test_agent_runtime_error_returns_bad_gateway(tmp_path: Path) -> None:
+    storage = SQLiteStorage(tmp_path / "upstream.db")
+
+    def failing_agent(state: AgentState) -> AgentState:
+        raise RuntimeError("Model provider unavailable")
+
+    with TestClient(create_app(storage, failing_agent)) as test_client:
+        response = test_client.post(
+            "/plans",
+            json={"profil": _profile().model_dump(mode="json")},
+        )
+
+    assert response.status_code == 502
+    assert "temporairement indisponible" in response.json()["detail"]
+    storage.close()
