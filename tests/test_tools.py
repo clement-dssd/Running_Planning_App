@@ -1,0 +1,105 @@
+"""Unit tests for deterministic running calculations and safety rules."""
+
+from datetime import date
+
+import pytest
+
+from app.models import RecordRecent, Seance, TypeSeance, TypeSemaine
+from app.tools.running_calc import (
+    calculer_allures,
+    calculer_allures_depuis_record,
+    calculer_volume_hebdomadaire,
+    calculer_vma_depuis_record,
+    detecter_alerte_sante,
+    verifier_progression_volume,
+    verifier_recuperation,
+)
+
+
+def test_calculer_allures_convertit_vma_en_secondes_par_kilometre() -> None:
+    zones = calculer_allures(15)
+
+    assert zones.endurance_fondamentale.allure_min_sec_km == 343
+    assert zones.endurance_fondamentale.allure_max_sec_km == 400
+    assert zones.seuil.allure_min_sec_km == 282
+    assert zones.seuil.allure_max_sec_km == 300
+    assert zones.vma.allure_min_sec_km == 240
+    assert zones.vma.allure_max_sec_km == 267
+
+
+@pytest.mark.parametrize("vma_kmh", [0, -1, float("inf"), float("nan")])
+def test_calculer_allures_rejette_une_vma_invalide(vma_kmh: float) -> None:
+    with pytest.raises(ValueError):
+        calculer_allures(vma_kmh)
+
+
+def test_calculer_allures_depuis_un_record_recent() -> None:
+    record = RecordRecent(distance_km=5, temps_secondes=1500)
+
+    assert calculer_vma_depuis_record(record) == pytest.approx(13.01, abs=0.02)
+    zones = calculer_allures_depuis_record(record)
+    assert zones.vma.allure_min_sec_km < zones.endurance_fondamentale.allure_min_sec_km
+
+
+def test_calculer_volume_hebdomadaire_somme_les_distances() -> None:
+    seances = [
+        _seance(date(2026, 1, 5), TypeSeance.FOOTING, 6),
+        _seance(date(2026, 1, 7), TypeSeance.FRACTIONNE, 8.5),
+    ]
+
+    assert calculer_volume_hebdomadaire(seances) == 14.5
+
+
+def test_progression_superieure_a_dix_pourcent_requiert_validation() -> None:
+    result = verifier_progression_volume(30, 34)
+
+    assert not result.autorisee
+    assert result.validation_requise
+    assert result.augmentation_pct == pytest.approx(13.333333)
+
+    approved = verifier_progression_volume(30, 34, validation_explicite=True)
+    assert approved.autorisee
+    assert not approved.validation_requise
+
+
+def test_semaine_d_assimilation_exemptee_du_plafond() -> None:
+    result = verifier_progression_volume(
+        30,
+        34,
+        type_semaine=TypeSemaine.ASSIMILATION,
+    )
+
+    assert result.autorisee
+    assert not result.validation_requise
+
+
+def test_recuperation_refuse_deux_seances_intenses_consecutives() -> None:
+    result = verifier_recuperation(
+        [
+            _seance(date(2026, 1, 5), TypeSeance.FRACTIONNE, 8),
+            _seance(date(2026, 1, 6), TypeSeance.ALLURE_SPECIFIQUE, 7),
+            _seance(date(2026, 1, 8), TypeSeance.FRACTIONNE, 6),
+        ]
+    )
+
+    assert not result.autorisee
+    assert result.dates_consecutives == [(date(2026, 1, 5), date(2026, 1, 6))]
+
+
+def test_alerte_sante_recommande_reduction_et_avis_medical() -> None:
+    alert = detecter_alerte_sante("Douleur aiguë au mollet après la séance")
+    no_alert = detecter_alerte_sante("Aucune douleur, seulement un peu de fatigue")
+
+    assert alert.signal_detecte
+    assert alert.reduire_ou_arreter
+    assert alert.consulter_professionnel
+    assert not no_alert.signal_detecte
+
+
+def _seance(jour: date, type_seance: TypeSeance, distance_km: float) -> Seance:
+    return Seance(
+        date=jour,
+        type_seance=type_seance,
+        distance_km=distance_km,
+        description="Seance test",
+    )
