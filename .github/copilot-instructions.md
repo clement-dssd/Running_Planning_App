@@ -32,6 +32,7 @@ app/
 tests/
   test_tools.py    # Tests unitaires sur les calculs et règles métier
   test_api.py      # Tests d'intégration légers sur les endpoints (à ajouter en phase 2)
+```
 
 ## Workflow Git & branches
 - Ne jamais commiter directement sur `main` pour les tâches de développement.
