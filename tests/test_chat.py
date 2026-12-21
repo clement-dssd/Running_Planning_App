@@ -1,0 +1,332 @@
+"""Tests for structured running-coach chat and safe plan adjustments."""
+
+from datetime import date
+
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import BaseModel
+
+from app.agent import (
+    AgentState,
+    ChatAgentResult,
+    _risque_sante,
+    executer_chat,
+)
+from app.main import create_app
+from app.models import (
+    ChatHistoryResponse,
+    ChatIntent,
+    ChatMessage,
+    ChatRequest,
+    ChatResponse,
+    DistanceObjectif,
+    JourSemaine,
+    ModificationSeance,
+    ModificationType,
+    Plan,
+    ProfilCoureur,
+    PropositionChat,
+    Seance,
+    SemaineEntrainement,
+    TypeSeance,
+)
+from app.storage import SQLiteStorage
+
+
+def _plan() -> Plan:
+    profil = ProfilCoureur(
+        objectif=DistanceObjectif.DIX_KM,
+        nombre_semaines=4,
+        vma_kmh=14,
+        seances_par_semaine=2,
+        jours_preferes=[JourSemaine.LUNDI, JourSemaine.JEUDI],
+    )
+    semaines = [
+        SemaineEntrainement(
+            numero=numero,
+            seances=[
+                Seance(
+                    date=date(2026, 1, 5 + 7 * (numero - 1)),
+                    type_seance=TypeSeance.FOOTING,
+                    distance_km=5,
+                    description=f"Footing semaine {numero}",
+                ),
+                Seance(
+                    date=date(2026, 1, 8 + 7 * (numero - 1)),
+                    type_seance=TypeSeance.SORTIE_LONGUE,
+                    distance_km=4,
+                    description=f"Sortie longue semaine {numero}",
+                ),
+            ],
+        )
+        for numero in range(1, 5)
+    ]
+    return Plan(profil=profil, semaines=semaines)
+
+
+def _state() -> AgentState:
+    plan = _plan()
+    return AgentState(
+        profil=plan.profil,
+        plan=plan,
+        semaine_courante=plan.semaines[1],
+        date_debut=date(2026, 1, 5),
+        volume_base_hebdomadaire_km=9,
+    )
+
+
+def _caller_for(proposal: PropositionChat):
+    def caller(schema: type[BaseModel], prompt: str) -> BaseModel:
+        assert schema is PropositionChat
+        assert "Semaines pertinentes" in prompt
+        return proposal
+
+    return caller
+
+
+def test_chat_advice_does_not_change_plan() -> None:
+    state = _state()
+    original_plan = state.plan.model_copy(deep=True)
+    proposal = PropositionChat(
+        intention=ChatIntent.CONSEIL,
+        reponse="Garde une allure confortable pendant ton footing.",
+    )
+
+    result = executer_chat(
+        state,
+        ChatRequest(message="Comment gérer mon footing facile?"),
+        structured_caller=_caller_for(proposal),
+    )
+
+    assert not result.response.plan_updated
+    assert not result.response.modified_sessions
+    assert result.agent_state.plan == original_plan
+
+
+def test_chat_adjusts_multiple_current_and_next_week_sessions_only() -> None:
+    state = _state()
+    original = state.plan.model_copy(deep=True)
+    proposal = PropositionChat(
+        intention=ChatIntent.AJUSTEMENT,
+        reponse="J’ai allégé cette semaine et déplacé la sortie.",
+        modifications=[
+            ModificationSeance(
+                action=ModificationType.DEPLACER,
+                date_seance=date(2026, 1, 15),
+                nouvelle_date=date(2026, 1, 20),
+            ),
+            ModificationSeance(
+                action=ModificationType.REPOS,
+                date_seance=date(2026, 1, 19),
+            ),
+            ModificationSeance(
+                action=ModificationType.ALLEGER,
+                date_seance=date(2026, 1, 22),
+                distance_km=1,
+            ),
+        ],
+    )
+
+    result = executer_chat(
+        state,
+        ChatRequest(message="Je ne peux pas m’entraîner jeudi; reporte et allège la semaine suivante."),
+        structured_caller=_caller_for(proposal),
+    )
+
+    assert result.response.plan_updated
+    assert result.response.changes_summary
+    updated = result.agent_state.plan
+    assert updated is not None
+    assert updated.semaines[0] == original.semaines[0]
+    assert updated.semaines[3] == original.semaines[3]
+    assert any(item.date == date(2026, 1, 20) for item in updated.semaines[2].seances)
+    assert not any(item.date == date(2026, 1, 15) for item in updated.semaines[1].seances)
+    assert not any(item.date == date(2026, 1, 19) for item in updated.semaines[2].seances)
+    assert next(item for item in updated.semaines[2].seances if item.date == date(2026, 1, 22)).distance_km == 1
+
+
+def test_chat_asks_clarification_on_pain_without_calling_llm() -> None:
+    def forbidden_caller(schema: type[BaseModel], prompt: str) -> BaseModel:
+        raise AssertionError("A health-risk request is handled conservatively first.")
+
+    state = _state()
+    result = executer_chat(
+        state,
+        ChatRequest(message="J’ai une douleur aiguë au genou."),
+        structured_caller=forbidden_caller,
+    )
+
+    assert result.response.clarification_needed
+    assert not result.response.plan_updated
+    assert "medecin" in result.response.coach_message
+    assert result.agent_state.plan == state.plan
+    assert _risque_sante("Je ressens une douleur au mollet")
+
+
+def test_invalid_structured_proposal_does_not_mutate_input_plan() -> None:
+    state = _state()
+    original = state.plan.model_copy(deep=True)
+
+    def invalid_caller(schema: type[BaseModel], prompt: str) -> BaseModel:
+        return PropositionChat.model_construct(
+            intention=ChatIntent.AJUSTEMENT,
+            reponse="Je modifie le plan.",
+            modifications=[],
+        )
+
+    with pytest.raises(ValueError):
+        executer_chat(
+            state,
+            ChatRequest(message="Change mes séances."),
+            structured_caller=invalid_caller,
+        )
+
+    assert state.plan == original
+
+
+def test_chat_rejects_adjustment_that_breaks_weekly_load() -> None:
+    state = _state()
+    proposal = PropositionChat(
+        intention=ChatIntent.AJUSTEMENT,
+        reponse="J’ajoute une sortie.",
+        modifications=[
+            ModificationSeance(
+                action=ModificationType.AJOUTER,
+                nouvelle_date=date(2026, 1, 16),
+                type_seance=TypeSeance.SORTIE_LONGUE,
+                distance_km=10,
+                description="Sortie longue",
+            )
+        ],
+    )
+
+    result = executer_chat(
+        state,
+        ChatRequest(message="Ajoute une sortie longue."),
+        structured_caller=_caller_for(proposal),
+    )
+
+    assert result.response.clarification_needed
+    assert not result.response.plan_updated
+    assert result.agent_state.plan == state.plan
+
+
+def test_chat_requests_clarification_when_adjustment_breaks_recovery() -> None:
+    state = _state()
+    assert state.plan is not None
+    state.plan.semaines[1].seances[1].type_seance = TypeSeance.FRACTIONNE
+    proposal = PropositionChat(
+        intention=ChatIntent.AJUSTEMENT,
+        reponse="J’ai déplacé les séances.",
+        modifications=[
+            ModificationSeance(
+                action=ModificationType.REMPLACER,
+                date_seance=date(2026, 1, 12),
+                type_seance=TypeSeance.FRACTIONNE,
+                distance_km=5,
+                description="Fractionné",
+            ),
+            ModificationSeance(
+                action=ModificationType.DEPLACER,
+                date_seance=date(2026, 1, 15),
+                nouvelle_date=date(2026, 1, 13),
+            ),
+        ],
+    )
+
+    result = executer_chat(
+        state,
+        ChatRequest(message="Décale les séances pour moi."),
+        structured_caller=_caller_for(proposal),
+    )
+
+    assert result.response.clarification_needed
+    assert not result.response.plan_updated
+    assert result.agent_state.plan == state.plan
+
+
+def test_chat_endpoint_persists_conversation_and_adjusted_plan(
+    tmp_path,
+) -> None:
+    storage = SQLiteStorage(tmp_path / "chat.db")
+    state = _state()
+    storage.save_agent_state(state)
+    proposal = PropositionChat(
+        intention=ChatIntent.AJUSTEMENT,
+        reponse="J’ai allégé la séance.",
+        modifications=[
+            ModificationSeance(
+                action=ModificationType.ALLEGER,
+                date_seance=date(2026, 1, 12),
+                distance_km=4,
+            )
+        ],
+    )
+
+    def runner(
+        agent_state: AgentState,
+        request: ChatRequest,
+        history: list[ChatMessage],
+    ) -> ChatAgentResult:
+        return executer_chat(
+            agent_state,
+            request,
+            history,
+            structured_caller=_caller_for(proposal),
+        )
+
+    with TestClient(create_app(storage=storage, chat_runner=runner)) as client:
+        response = client.post("/chat", json={"message": "Allège lundi."})
+        history = client.get("/chat/history")
+        restored = storage.get_plan()
+
+    assert response.status_code == 200
+    assert response.json()["plan_updated"]
+    assert history.status_code == 200
+    messages = ChatHistoryResponse.model_validate(history.json()).messages
+    assert [message.role.value for message in messages] == ["user", "coach"]
+    assert messages[0].content == "Allège lundi."
+    assert restored is not None
+    assert restored.semaines[1].seances[0].distance_km == 4
+    storage.close()
+
+
+def test_invalid_proposal_does_not_write_messages_or_update_plan(tmp_path) -> None:
+    storage = SQLiteStorage(tmp_path / "invalid-chat.db")
+    state = _state()
+    storage.save_agent_state(state)
+    original = state.plan.model_copy(deep=True)
+
+    def runner(
+        agent_state: AgentState,
+        request: ChatRequest,
+        history: list[ChatMessage],
+    ) -> ChatAgentResult:
+        return executer_chat(
+            agent_state,
+            request,
+            history,
+            structured_caller=lambda schema, prompt: PropositionChat.model_construct(
+                intention=ChatIntent.AJUSTEMENT,
+                reponse="Tentative invalide",
+                modifications=[],
+            ),
+        )
+
+    with TestClient(create_app(storage=storage, chat_runner=runner)) as client:
+        response = client.post("/chat", json={"message": "Change le plan."})
+        history = client.get("/chat/history").json()
+
+    assert response.status_code == 422
+    assert history["messages"] == []
+    assert storage.get_plan() == original
+    storage.close()
+
+
+def test_chat_history_endpoint_validates_limit(tmp_path) -> None:
+    storage = SQLiteStorage(tmp_path / "history.db")
+    with TestClient(create_app(storage=storage)) as client:
+        response = client.get("/chat/history?limit=201")
+
+    assert response.status_code == 422
+    storage.close()

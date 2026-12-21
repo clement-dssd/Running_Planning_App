@@ -7,6 +7,8 @@ import pytest
 
 from app.agent import ActionAgent, AgentState, ReponseAgent
 from app.models import (
+    ChatRequest,
+    ChatResponse,
     DistanceObjectif,
     JourSemaine,
     Plan,
@@ -199,3 +201,81 @@ def test_empty_store_has_no_agent_state(store: SQLiteStorage) -> None:
     assert store.get_plan() is None
     assert store.get_current_week() is None
     assert store.load_agent_state() is None
+
+
+def test_chat_exchange_persists_both_messages_in_chronological_order(
+    store: SQLiteStorage,
+) -> None:
+    request = ChatRequest(message="Je suis fatigué cette semaine.")
+    response = ChatResponse(
+        coach_message="Allège ta séance et privilégie la récupération.",
+        plan_updated=False,
+    )
+
+    store.save_chat_exchange(request, response)
+    history = store.get_chat_history()
+
+    assert [message.role.value for message in history] == ["user", "coach"]
+    assert history[0].content == request.message
+    assert history[1].content == response.coach_message
+    assert history[0].created_at <= history[1].created_at
+
+
+def test_chat_history_returns_only_recent_messages(store: SQLiteStorage) -> None:
+    for index in range(3):
+        store.save_chat_exchange(
+            ChatRequest(message=f"Question {index}"),
+            ChatResponse(coach_message=f"Réponse {index}", plan_updated=False),
+        )
+
+    history = store.get_chat_history(limit=2)
+
+    assert [message.content for message in history] == [
+        "Question 2",
+        "Réponse 2",
+    ]
+
+
+def test_invalid_chat_exchange_writes_no_messages(store: SQLiteStorage) -> None:
+    with pytest.raises(ValueError, match="plan valide"):
+        store.save_chat_exchange(
+            ChatRequest(message="Réorganise le plan."),
+            ChatResponse(
+                coach_message="Je vais ajuster.",
+                plan_updated=True,
+                changes_summary="Séance déplacée.",
+            ),
+        )
+
+    assert store.get_chat_history() == []
+
+
+def test_chat_exchange_rejects_profile_replacement_without_writing_messages(
+    store: SQLiteStorage,
+) -> None:
+    plan = _plan()
+    store.save_plan(plan)
+    other_profile = ProfilCoureur(
+        objectif=DistanceObjectif.CINQ_KM,
+        nombre_semaines=4,
+        vma_kmh=14.5,
+        seances_par_semaine=2,
+        jours_preferes=[JourSemaine.MARDI, JourSemaine.SAMEDI],
+    )
+    replacement_plan = Plan(profil=other_profile, semaines=plan.semaines)
+
+    with pytest.raises(ValueError, match="ne peut pas modifier le profil"):
+        store.save_chat_exchange(
+            ChatRequest(message="Change mon profil"),
+            ChatResponse(
+                coach_message="Profil remplacé.",
+                plan_updated=True,
+                changes_summary="Plan remplacé.",
+            ),
+            plan=replacement_plan,
+            semaine_courante=plan.semaines[0],
+        )
+
+    assert store.get_profile() == plan.profil
+    assert store.get_plan() == plan
+    assert store.get_chat_history() == []

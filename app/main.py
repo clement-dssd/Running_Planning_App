@@ -5,14 +5,34 @@ from collections.abc import Callable
 from datetime import date
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from pydantic import Field
 
-from app.agent import AgentState, ReponseAgent, executer_agent
-from app.models import Modele, Plan, ProfilCoureur, RetourSeance, SemaineEntrainement
+from app.agent import (
+    AgentState,
+    ChatAgentResult,
+    ReponseAgent,
+    executer_agent,
+    executer_chat,
+)
+from app.models import (
+    ChatHistoryResponse,
+    ChatMessage,
+    ChatRequest,
+    ChatResponse,
+    Modele,
+    Plan,
+    ProfilCoureur,
+    RetourSeance,
+    SemaineEntrainement,
+)
 from app.storage import SQLiteStorage
 
 AgentRunner = Callable[[AgentState], AgentState]
+ChatRunner = Callable[
+    [AgentState, ChatRequest, list[ChatMessage]],
+    ChatAgentResult,
+]
 
 
 class CreationPlanRequest(Modele):
@@ -61,6 +81,10 @@ def _get_agent_runner(request: Request) -> AgentRunner:
     return request.app.state.agent_runner
 
 
+def _get_chat_runner(request: Request) -> ChatRunner:
+    return request.app.state.chat_runner
+
+
 def _run_and_persist(
     state: AgentState,
     storage: SQLiteStorage,
@@ -98,6 +122,7 @@ def _run_and_persist(
 def create_app(
     storage: SQLiteStorage | None = None,
     agent_runner: AgentRunner | None = None,
+    chat_runner: ChatRunner | None = None,
 ) -> FastAPI:
     """Create the API with optional storage and agent overrides for tests."""
     application = FastAPI(
@@ -107,6 +132,7 @@ def create_app(
     )
     application.state.storage = storage
     application.state.agent_runner = agent_runner or executer_agent
+    application.state.chat_runner = chat_runner or executer_chat
 
     @application.get("/health", response_model=HealthResponse, tags=["health"])
     def health(
@@ -256,6 +282,111 @@ def create_app(
     ) -> list[ReponseAgent]:
         try:
             return repository.list_adaptations()
+        except (OSError, sqlite3.Error) as error:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Le stockage SQLite est indisponible.",
+            ) from error
+
+    @application.post(
+        "/chat",
+        response_model=ChatResponse,
+        tags=["chat"],
+    )
+    def chat(
+        payload: ChatRequest,
+        repository: Annotated[SQLiteStorage, Depends(_get_storage)],
+        runner: Annotated[ChatRunner, Depends(_get_chat_runner)],
+    ) -> ChatResponse:
+        try:
+            state = repository.load_agent_state()
+            history = repository.get_chat_history(limit=12)
+        except ValueError as error:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(error),
+            ) from error
+        except (OSError, sqlite3.Error) as error:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Le stockage SQLite est indisponible.",
+            ) from error
+        if state is None or state.plan is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Aucun plan n'est disponible pour discuter avec le coach.",
+            )
+        try:
+            result = runner(state, payload, history)
+        except ValueError as error:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(error),
+            ) from error
+        except (TimeoutError, ConnectionError, RuntimeError) as error:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Le service de chat est temporairement indisponible.",
+            ) from error
+
+        updated_state = result.agent_state
+        if updated_state.profil != state.profil:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Le chat ne peut pas modifier le profil coureur.",
+            )
+        if (
+            result.response.plan_updated
+            and (
+                updated_state.plan is None
+                or updated_state.plan.profil != state.profil
+            )
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Le chat ne peut pas remplacer le plan ou le profil coureur.",
+            )
+        try:
+            repository.save_chat_exchange(
+                payload,
+                result.response,
+                plan=updated_state.plan if result.response.plan_updated else None,
+                semaine_courante=(
+                    updated_state.semaine_courante
+                    if result.response.plan_updated
+                    else None
+                ),
+            )
+        except ValueError as error:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(error),
+            ) from error
+        except (OSError, sqlite3.Error) as error:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Impossible de sauvegarder la conversation.",
+            ) from error
+        return result.response
+
+    @application.get(
+        "/chat/history",
+        response_model=ChatHistoryResponse,
+        tags=["chat"],
+    )
+    def chat_history(
+        repository: Annotated[SQLiteStorage, Depends(_get_storage)],
+        limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    ) -> ChatHistoryResponse:
+        try:
+            return ChatHistoryResponse(
+                messages=repository.get_chat_history(limit=limit)
+            )
+        except ValueError as error:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(error),
+            ) from error
         except (OSError, sqlite3.Error) as error:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
