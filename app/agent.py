@@ -11,7 +11,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import Runnable
 from langgraph.graph import END, START, StateGraph
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from app.models import (
     AlerteSante,
@@ -27,6 +27,7 @@ from app.models import (
     Modele,
     Plan,
     PropositionChat,
+    ProfilBrouillon,
     ProfilCoureur,
     RetourSeance,
     Seance,
@@ -532,6 +533,30 @@ def _risque_sante(message: str) -> bool:
     return detecter_alerte_sante(message).signal_detecte
 
 
+def _informations_profil_manquantes(
+    profil: ProfilBrouillon | None,
+) -> list[str]:
+    """List the required profile details that prevent initial plan generation."""
+    missing: list[str] = []
+    if profil is None or profil.objectif is None:
+        missing.append("l'objectif de course (5 km, 10 km, semi-marathon ou marathon)")
+    if profil is None or (
+        profil.date_objectif is None and profil.nombre_semaines is None
+    ):
+        missing.append("la date de l'objectif ou le nombre de semaines")
+    if profil is None or profil.vma_kmh is None:
+        record = profil.record_recent if profil is not None else None
+        if record is None:
+            missing.append("la VMA ou un record récent")
+        elif record.distance_km is None or record.temps_secondes is None:
+            missing.append("la distance et le temps du record récent")
+    if profil is None or profil.seances_par_semaine is None:
+        missing.append("le nombre de séances par semaine")
+    if profil is None or not profil.jours_preferes:
+        missing.append("les jours disponibles pour courir")
+    return missing
+
+
 def _construire_prompt_chat(
     state: AgentState,
     message: ChatRequest,
@@ -818,11 +843,51 @@ def executer_chat(
         if proposal is None:
             raise ValueError("La proposition de chat est absente.")
         if proposal.intention == ChatIntent.CREATION_PLAN:
-            if current.agent_state.plan is not None or proposal.profil_initial is None:
-                raise ValueError("La creation initiale exige l'absence de plan et un profil valide.")
+            if current.agent_state.plan is not None:
+                raise ValueError(
+                    "La creation initiale exige l'absence d'un plan existant."
+                )
+            missing = _informations_profil_manquantes(proposal.profil_initial)
+            if missing:
+                response = ChatResponse(
+                    coach_message=(
+                        f"{proposal.reponse}\n\nPour préparer ton plan, il me manque "
+                        f"{'; '.join(missing)}. Peux-tu me préciser ces informations ?"
+                    ),
+                    plan_updated=False,
+                    clarification_needed=True,
+                )
+                return {
+                    "resultat": ChatAgentResult(
+                        response=response,
+                        agent_state=current.agent_state,
+                    )
+                }
+            if proposal.profil_initial is None:
+                raise ValueError("Le profil initial est requis apres verification.")
+            try:
+                profil = ProfilCoureur.model_validate(
+                    proposal.profil_initial.model_dump(exclude_none=True)
+                )
+            except ValidationError as error:
+                response = ChatResponse(
+                    coach_message=(
+                        f"{proposal.reponse}\n\nLes informations du profil sont "
+                        "incohérentes. Peux-tu les vérifier et préciser les "
+                        f"éléments manquants ? ({error})"
+                    ),
+                    plan_updated=False,
+                    clarification_needed=True,
+                )
+                return {
+                    "resultat": ChatAgentResult(
+                        response=response,
+                        agent_state=current.agent_state,
+                    )
+                }
             initial_state = current.agent_state.model_copy(
                 update={
-                    "profil": proposal.profil_initial,
+                    "profil": profil,
                     "message_utilisateur": current.message.message,
                     "plan": None,
                     "semaine_courante": None,

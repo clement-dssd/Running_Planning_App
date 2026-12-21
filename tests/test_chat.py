@@ -27,6 +27,7 @@ from app.models import (
     ModificationSeance,
     ModificationType,
     Plan,
+    ProfilBrouillon,
     ProfilCoureur,
     PropositionChat,
     Seance,
@@ -306,7 +307,7 @@ def test_chat_creates_initial_plan_from_empty_database(tmp_path) -> None:
     proposal = PropositionChat(
         intention=ChatIntent.CREATION_PLAN,
         reponse="J’ai préparé ton plan de course.",
-        profil_initial=profile,
+        profil_initial=ProfilBrouillon.model_validate(profile.model_dump()),
     )
 
     def caller(schema: type[BaseModel], prompt: str) -> BaseModel:
@@ -398,6 +399,31 @@ def test_chat_asks_for_profile_details_before_initial_plan(tmp_path) -> None:
     storage.close()
 
 
+def test_chat_requests_missing_goal_timeframe_without_crashing() -> None:
+    proposal = PropositionChat.model_validate(
+        {
+            "intention": "creation_plan",
+            "reponse": "Je peux préparer ton plan.",
+            "profil_initial": {
+                "objectif": "10km",
+                "vma_kmh": 14,
+                "seances_par_semaine": 2,
+                "jours_preferes": ["lundi", "jeudi"],
+            },
+        }
+    )
+    result = executer_chat(
+        AgentState(),
+        ChatRequest(message="Prépare-moi un plan de 10 km."),
+        structured_caller=_caller_for(proposal),
+    )
+
+    assert result.response.clarification_needed
+    assert not result.response.plan_updated
+    assert "date de l'objectif ou le nombre de semaines" in result.response.coach_message
+    assert result.agent_state.plan is None
+
+
 def test_chat_clarification_keeps_unknown_initial_profile_null(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -453,7 +479,7 @@ def test_chat_does_not_replace_existing_plan_with_initial_creation_request() -> 
     proposal = PropositionChat(
         intention=ChatIntent.CREATION_PLAN,
         reponse="Je vais créer un nouveau plan.",
-        profil_initial=state.profil,
+        profil_initial=ProfilBrouillon.model_validate(state.profil.model_dump()),
     )
 
     result = executer_chat(

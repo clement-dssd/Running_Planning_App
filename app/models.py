@@ -89,6 +89,26 @@ class ProfilCoureur(Modele):
             raise ValueError("Le nombre de seances ne peut depasser les jours preferes.")
         return self
 
+
+class RecordRecentBrouillon(Modele):
+    """Partial race result parsed before strict profile validation."""
+
+    distance_km: float | None = None
+    temps_secondes: int | None = None
+
+
+class ProfilBrouillon(Modele):
+    """Partial profile parsed from chat before strict domain validation."""
+
+    objectif: DistanceObjectif | None = None
+    date_objectif: date | None = None
+    nombre_semaines: int | None = None
+    vma_kmh: float | None = None
+    record_recent: RecordRecentBrouillon | None = None
+    seances_par_semaine: int | None = None
+    jours_preferes: list[JourSemaine] | None = None
+
+
 class Seance(Modele):
     """One planned training session."""
 
@@ -302,11 +322,12 @@ class PropositionChat(Modele):
     reponse: str = Field(min_length=1, max_length=4000)
     question_clarification: str | None = Field(default=None, max_length=1000)
     modifications: list[ModificationSeance] = Field(default_factory=list, max_length=14)
-    profil_initial: ProfilCoureur | None = Field(
+    profil_initial: ProfilBrouillon | None = Field(
         default=None,
         description=(
             "Profil initial complet, uniquement pour une creation de plan. "
-            "Pour une clarification ou si la VMA/le record recent manque, utiliser null."
+            "Les champs peuvent etre incomplets; pour une clarification, utiliser "
+            "profil_initial=null si aucune information de profil n'est disponible."
         ),
     )
 
@@ -320,8 +341,6 @@ class PropositionChat(Modele):
                 raise ValueError("Un ajustement ne peut pas definir de profil initial.")
         elif self.modifications:
             raise ValueError("Seule une intention d'ajustement peut modifier le plan.")
-        if self.intention == ChatIntent.CREATION_PLAN and self.profil_initial is None:
-            raise ValueError("La creation d'un plan exige un profil complet.")
         if (
             self.intention != ChatIntent.CREATION_PLAN
             and self.profil_initial is not None
