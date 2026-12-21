@@ -15,9 +15,18 @@ from pydantic import BaseModel, Field
 
 from app.models import (
     AlerteSante,
+    ChatHistoryResponse,
+    ChatIntent,
+    ChatMessage,
+    ChatRequest,
+    ChatResponse,
+    ChatRole,
+    ModificationSeance,
+    ModificationType,
     JourSemaine,
     Modele,
     Plan,
+    PropositionChat,
     ProfilCoureur,
     RetourSeance,
     Seance,
@@ -32,6 +41,7 @@ from app.tools.running_calc import (
     calculer_allures_depuis_record,
     calculer_volume_cible,
     calculer_volume_hebdomadaire,
+    detecter_alerte_sante,
     evaluer_retour,
     repartir_volume,
     verifier_progression_volume,
@@ -141,8 +151,9 @@ def _creer_caller_langchain() -> StructuredCaller:
             [
                 SystemMessage(
                     content=(
-                        "Tu proposes uniquement la structure des seances. "
-                        "Ne calcule ni distance, ni allure, ni charge."
+                        "Respecte strictement le schema structure demande. "
+                        "Ne calcule ni allure, ni volume, ni charge; ces calculs "
+                        "sont reserves aux outils Python."
                     )
                 ),
                 HumanMessage(content=prompt),
@@ -484,3 +495,363 @@ def executer_agent(
     agent = creer_agent(structured_caller)
     result = agent.invoke(state.model_dump())
     return AgentState.model_validate(result)
+
+
+class ChatAgentResult(Modele):
+    """Validated chat response and the resulting plan state."""
+
+    response: ChatResponse
+    agent_state: AgentState
+
+
+class _ChatGraphState(Modele):
+    """State passed through the chat-specific LangGraph."""
+
+    agent_state: AgentState
+    message: ChatRequest
+    historique: list[ChatMessage] = Field(default_factory=list)
+    proposition: PropositionChat | None = None
+    resultat: ChatAgentResult | None = None
+
+
+def _risque_sante(message: str) -> bool:
+    """Require clarification before any plan edit when pain/injury is mentioned."""
+    return detecter_alerte_sante(message).signal_detecte
+
+
+def _construire_prompt_chat(
+    state: AgentState,
+    message: ChatRequest,
+    historique: list[ChatMessage],
+) -> str:
+    """Build a bounded prompt with the current plan and recent conversation."""
+    weeks = (
+        [
+            week
+            for week in state.plan.semaines
+            if state.semaine_courante is None
+            or week.numero >= state.semaine_courante.numero
+        ]
+        if state.plan is not None
+        else []
+    )
+    return (
+        "Tu es un coach running prudent. Reponds en francais, simplement. "
+        "Decide entre conseil pur, ajustement cible, ou clarification. "
+        "Une demande de blessure, douleur, report incertain ou indisponibilite "
+        "ambigue doit conduire a une clarification et aucun changement. "
+        "Ne modifie que les dates explicitement concernees et les seances utiles "
+        "a la demande; ne supprime jamais le plan ni ne reecris les semaines "
+        "sans rapport. Les dates doivent rester dans la periode du plan. "
+        "Les operations sont deplacer, alleger, remplacer, repos, ajouter. "
+        "Respecte les jours sans deux seances intenses consecutives et ne depasse "
+        "pas +10% de volume hebdomadaire hors semaine de reprise/affutage/"
+        "assimilation. Ne propose aucune allure ou distance devinee; indique une "
+        "distance seulement si l'utilisateur la demande ou si elle est deja dans "
+        "le plan. Pour toute ambiguite, pose une question et n'inclus aucune modification.\n"
+        f"Profil: {state.profil.model_dump_json()}\n"
+        f"Debut du plan: {state.date_debut.isoformat()}\n"
+        f"Semaines pertinentes: {[week.model_dump(mode='json') for week in weeks]}\n"
+        "Conversation recente: "
+        f"{[message.model_dump(mode='json') for message in historique[-12:]]}\n"
+        f"Demande: {message.message}"
+    )
+
+
+def _semaine_pour_date(state: AgentState, jour: date) -> SemaineEntrainement:
+    """Find a plan week by its offset from the stored plan start date."""
+    if state.plan is None:
+        raise ValueError("Aucun plan n'est disponible.")
+    delta_days = (jour - state.date_debut).days
+    if delta_days < 0:
+        raise ValueError("Une modification ne peut viser une date avant le plan.")
+    numero = delta_days // 7 + 1
+    semaine = next(
+        (week for week in state.plan.semaines if week.numero == numero),
+        None,
+    )
+    if semaine is None:
+        raise ValueError("La date de modification est hors de la periode du plan.")
+    if (
+        state.semaine_courante is not None
+        and numero < state.semaine_courante.numero
+    ):
+        raise ValueError("Une modification ne peut viser une semaine deja passee.")
+    return semaine
+
+
+def appliquer_modifications_chat(
+    state: AgentState,
+    modifications: list[ModificationSeance],
+) -> tuple[Plan, SemaineEntrainement, list[Seance], str]:
+    """Apply validated targeted changes to a copy of the active/future plan."""
+    if state.plan is None:
+        raise ValueError("Aucun plan n'est disponible pour un ajustement.")
+    if not modifications:
+        raise ValueError("La proposition d'ajustement est vide.")
+
+    plan = state.plan.model_copy(deep=True)
+    modifications_cibles: set[date] = set()
+    nouvelles_dates: set[date] = set()
+    descriptions: list[str] = []
+    modified_sessions: list[Seance] = []
+    semaines_modifiees: set[int] = set()
+
+    for modification in modifications:
+        cible_date = modification.date_seance
+        if cible_date is not None:
+            if cible_date in modifications_cibles:
+                raise ValueError("Une seance ne peut etre modifiee deux fois.")
+            modifications_cibles.add(cible_date)
+            semaine = _semaine_pour_date(state, cible_date)
+            seance = next(
+                (item for item in semaine.seances if item.date == cible_date),
+                None,
+            )
+            if seance is None:
+                raise ValueError("La seance cible n'existe pas dans le plan.")
+            semaine_copie = next(item for item in plan.semaines if item.numero == semaine.numero)
+            cible = next(item for item in semaine_copie.seances if item.date == cible_date)
+            semaines_modifiees.add(semaine.numero)
+
+            if modification.action == ModificationType.DEPLACER:
+                assert modification.nouvelle_date is not None
+                semaine_destination = _semaine_pour_date(state, modification.nouvelle_date)
+                if modification.nouvelle_date in nouvelles_dates:
+                    raise ValueError("Plusieurs seances sont deplacees vers la meme date.")
+                nouvelles_dates.add(modification.nouvelle_date)
+                semaine_destination_copie = next(
+                    item
+                    for item in plan.semaines
+                    if item.numero == semaine_destination.numero
+                )
+                if any(
+                    item.date == modification.nouvelle_date
+                    and item is not cible
+                    for item in semaine_destination_copie.seances
+                ):
+                    raise ValueError("La nouvelle date contient deja une seance.")
+                semaine_copie.seances.remove(cible)
+                semaine_destination_copie.seances.append(cible)
+                cible.date = modification.nouvelle_date
+                semaines_modifiees.add(semaine_destination.numero)
+                descriptions.append(
+                    f"{cible_date.isoformat()} deplacee au {modification.nouvelle_date.isoformat()}"
+                )
+                modified_sessions.append(cible)
+            elif modification.action == ModificationType.ALLEGER:
+                assert modification.distance_km is not None
+                if modification.distance_km >= cible.distance_km:
+                    raise ValueError("Un allegement doit reduire la distance prevue.")
+                cible.distance_km = modification.distance_km
+                descriptions.append(
+                    f"{cible_date.isoformat()} allegee a {cible.distance_km:g} km"
+                )
+            elif modification.action == ModificationType.REMPLACER:
+                assert modification.type_seance is not None
+                assert modification.distance_km is not None
+                assert modification.description is not None
+                cible.type_seance = modification.type_seance
+                cible.distance_km = modification.distance_km
+                cible.description = modification.description
+                descriptions.append(f"{cible_date.isoformat()} remplacee")
+            elif modification.action == ModificationType.REPOS:
+                semaine_copie.seances.remove(cible)
+                descriptions.append(f"{cible_date.isoformat()} remplacee par du repos")
+            if modification.action != ModificationType.DEPLACER:
+                modified_sessions.append(cible)
+        else:
+            assert modification.action == ModificationType.AJOUTER
+            assert modification.nouvelle_date is not None
+            assert modification.type_seance is not None
+            assert modification.distance_km is not None
+            assert modification.description is not None
+            if modification.nouvelle_date in nouvelles_dates:
+                raise ValueError("Plusieurs seances sont ajoutees a la meme date.")
+            nouvelles_dates.add(modification.nouvelle_date)
+            semaine = _semaine_pour_date(state, modification.nouvelle_date)
+            semaine_copie = next(
+                item for item in plan.semaines if item.numero == semaine.numero
+            )
+            new_session = Seance(
+                date=modification.nouvelle_date,
+                type_seance=modification.type_seance,
+                distance_km=modification.distance_km,
+                description=modification.description,
+            )
+            semaine_copie.seances.append(new_session)
+            semaines_modifiees.add(semaine.numero)
+            modified_sessions.append(new_session)
+            descriptions.append(
+                f"seance ajoutee le {modification.nouvelle_date.isoformat()}"
+            )
+
+    if sum(len(week.seances) for week in plan.semaines) == 0:
+        raise ValueError("L'ajustement ne peut pas effacer l'integralite du plan.")
+
+    validated_plan = Plan.model_validate(plan.model_dump())
+    all_dates = [
+        session.date
+        for week in validated_plan.semaines
+        for session in week.seances
+    ]
+    if len(all_dates) != len(set(all_dates)):
+        raise ValueError("Deux seances ne peuvent etre planifiees le meme jour.")
+    for week in validated_plan.semaines:
+        if not week.seances and week.numero in semaines_modifiees:
+            raise ValueError("Une adaptation ne peut vider une semaine entiere.")
+    verification = verifier_recuperation(
+        [session for week in validated_plan.semaines for session in week.seances]
+    )
+    if not verification.autorisee:
+        raise ValueError("L'ajustement cree deux seances intenses consecutives.")
+
+    for numero in semaines_modifiees:
+        semaine = next(week for week in validated_plan.semaines if week.numero == numero)
+        if numero > 1:
+            precedente = next(
+                week for week in validated_plan.semaines if week.numero == numero - 1
+            )
+            progression = verifier_progression_volume(
+                calculer_volume_hebdomadaire(precedente.seances),
+                calculer_volume_hebdomadaire(semaine.seances),
+                type_semaine=semaine.type_semaine,
+            )
+            if not progression.autorisee:
+                raise ValueError(
+                    f"La semaine {numero} depasse le plafond de progression de 10%."
+                )
+
+    current_week = next(
+        (
+            week
+            for week in validated_plan.semaines
+            if state.semaine_courante is not None
+            and week.numero == state.semaine_courante.numero
+        ),
+        validated_plan.semaines[0],
+    )
+    return validated_plan, current_week, modified_sessions, "; ".join(descriptions)
+
+
+def executer_chat(
+    state: AgentState,
+    message: ChatRequest,
+    historique: list[ChatMessage] | None = None,
+    structured_caller: StructuredCaller | None = None,
+) -> ChatAgentResult:
+    """Run a structured LangGraph chat turn and safely apply plan changes."""
+    call_structured = structured_caller or _creer_caller_langchain()
+    initial = _ChatGraphState(
+        agent_state=state,
+        message=message,
+        historique=historique or [],
+    )
+
+    def proposer(current: _ChatGraphState) -> dict[str, object]:
+        if _risque_sante(current.message.message):
+            proposal = PropositionChat(
+                intention=ChatIntent.CLARIFICATION,
+                reponse=(
+                    "Par prudence, ne force pas et suspends les seances qui "
+                    "provoquent la douleur. En cas de douleur aiguë ou de blessure, "
+                    "consulte un medecin ou un kinesitherapeute."
+                ),
+                question_clarification=(
+                    "Peux-tu preciser la douleur, son intensite et les seances "
+                    "que tu souhaites reporter?"
+                ),
+            )
+        else:
+            prompt = _construire_prompt_chat(
+                current.agent_state,
+                current.message,
+                current.historique,
+            )
+            proposal = PropositionChat.model_validate(
+                call_structured(PropositionChat, prompt)
+            )
+        if current.agent_state.plan is None and proposal.modifications:
+            proposal = PropositionChat(
+                intention=ChatIntent.CLARIFICATION,
+                reponse="Je n'ai pas de plan enregistre a ajuster.",
+                question_clarification=(
+                    "Souhaites-tu d'abord creer un plan d'entrainement?"
+                ),
+            )
+        return {"proposition": proposal}
+
+    def appliquer(current: _ChatGraphState) -> dict[str, object]:
+        proposal = current.proposition
+        if proposal is None:
+            raise ValueError("La proposition de chat est absente.")
+        if proposal.intention != ChatIntent.AJUSTEMENT:
+            question = (
+                f"\n{proposal.question_clarification}"
+                if proposal.question_clarification
+                else ""
+            )
+            response = ChatResponse(
+                coach_message=f"{proposal.reponse}{question}",
+                plan_updated=False,
+                clarification_needed=(
+                    proposal.intention == ChatIntent.CLARIFICATION
+                ),
+            )
+            return {
+                "resultat": ChatAgentResult(
+                    response=response,
+                    agent_state=current.agent_state,
+                )
+            }
+
+        try:
+            plan, current_week, modified, summary = appliquer_modifications_chat(
+                current.agent_state,
+                proposal.modifications,
+            )
+        except ValueError as error:
+            response = ChatResponse(
+                coach_message=(
+                    "Je ne peux pas appliquer cet ajustement sans risquer "
+                    f"de perturber le plan ({error}). Peux-tu preciser ta demande?"
+                ),
+                plan_updated=False,
+                clarification_needed=True,
+            )
+            return {
+                "resultat": ChatAgentResult(
+                    response=response,
+                    agent_state=current.agent_state,
+                )
+            }
+
+        updated_state = current.agent_state.model_copy(
+            update={
+                "plan": plan,
+                "semaine_courante": current_week,
+                "message_utilisateur": current.message.message,
+            },
+            deep=True,
+        )
+        response = ChatResponse(
+            coach_message=proposal.reponse,
+            plan_updated=True,
+            changes_summary=summary,
+            modified_sessions=modified,
+        )
+        return {
+            "resultat": ChatAgentResult(
+                response=response,
+                agent_state=updated_state,
+            )
+        }
+
+    workflow = StateGraph(_ChatGraphState)
+    workflow.add_node("proposer", proposer)
+    workflow.add_node("appliquer", appliquer)
+    workflow.add_edge(START, "proposer")
+    workflow.add_edge("proposer", "appliquer")
+    workflow.add_edge("appliquer", END)
+    result = workflow.compile().invoke(initial.model_dump())
+    return ChatAgentResult.model_validate(result["resultat"])

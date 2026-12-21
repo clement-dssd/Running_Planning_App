@@ -114,12 +114,16 @@ def test_recuperation_refuse_deux_seances_intenses_consecutives() -> None:
 
 def test_alerte_sante_recommande_reduction_et_avis_medical() -> None:
     alert = detecter_alerte_sante("Douleur aiguë au mollet après la séance")
+    conversational_alert = detecter_alerte_sante("Je suis blessé, j'ai mal au genou.")
     no_alert = detecter_alerte_sante("Aucune douleur, seulement un peu de fatigue")
+    negated_alert = detecter_alerte_sante("Je n'ai pas mal au genou.")
 
     assert alert.signal_detecte
     assert alert.reduire_ou_arreter
     assert alert.consulter_professionnel
+    assert conversational_alert.signal_detecte
     assert not no_alert.signal_detecte
+    assert not negated_alert.signal_detecte
 
 
 def test_adaptation_ne_modifie_pas_la_semaine_source() -> None:

@@ -1,6 +1,6 @@
 """Validated domain models for running plans and training feedback."""
 
-from datetime import date
+from datetime import date, datetime, timezone
 from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -88,7 +88,6 @@ class ProfilCoureur(Modele):
         if self.seances_par_semaine > len(set(self.jours_preferes)):
             raise ValueError("Le nombre de seances ne peut depasser les jours preferes.")
         return self
-
 
 class Seance(Modele):
     """One planned training session."""
@@ -198,3 +197,156 @@ class ResultatAdaptation(Modele):
 
     semaine: SemaineEntrainement
     evaluation: EvaluationRetour
+
+
+class ChatRole(StrEnum):
+    """Roles stored in the coach conversation history."""
+
+    USER = "user"
+    COACH = "coach"
+
+
+class ChatRequest(Modele):
+    """A free-form message sent to the running coach."""
+
+    message: str = Field(min_length=1, max_length=4000)
+
+
+class ModificationType(StrEnum):
+    """Supported targeted changes to an existing planned session."""
+
+    DEPLACER = "deplacer"
+    ALLEGER = "alleger"
+    REMPLACER = "remplacer"
+    REPOS = "repos"
+    AJOUTER = "ajouter"
+
+
+class ModificationSeance(Modele):
+    """One explicit, narrowly-scoped session change proposed by the coach."""
+
+    action: ModificationType
+    date_seance: date | None = None
+    nouvelle_date: date | None = None
+    type_seance: TypeSeance | None = None
+    distance_km: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    description: str | None = Field(default=None, min_length=1, max_length=500)
+
+    @model_validator(mode="after")
+    def valider_champs_action(self) -> "ModificationSeance":
+        """Require the fields specific to each operation."""
+        if self.action == ModificationType.DEPLACER:
+            if self.date_seance is None or self.nouvelle_date is None:
+                raise ValueError("Un deplacement exige une date source et une nouvelle date.")
+            if any(
+                valeur is not None
+                for valeur in (self.type_seance, self.distance_km, self.description)
+            ):
+                raise ValueError("Un deplacement ne peut modifier d'autres champs.")
+        elif self.action == ModificationType.ALLEGER:
+            if self.date_seance is None or self.distance_km is None:
+                raise ValueError("Un allegement exige une date et une distance cible.")
+            if any(
+                valeur is not None
+                for valeur in (self.nouvelle_date, self.type_seance, self.description)
+            ):
+                raise ValueError("Un allegement ne peut modifier d'autres champs.")
+        elif self.action == ModificationType.REMPLACER:
+            if (
+                self.date_seance is None
+                or self.type_seance is None
+                or self.distance_km is None
+                or self.description is None
+            ):
+                raise ValueError("Un remplacement exige une date et une seance complete.")
+            if self.nouvelle_date is not None:
+                raise ValueError("Un remplacement ne peut deplacer la seance.")
+        elif self.action == ModificationType.REPOS:
+            if self.date_seance is None:
+                raise ValueError("Un repos exige la date de la seance a retirer.")
+            if any(
+                valeur is not None
+                for valeur in (
+                    self.nouvelle_date,
+                    self.type_seance,
+                    self.distance_km,
+                    self.description,
+                )
+            ):
+                raise ValueError("Un repos ne peut contenir de seance de remplacement.")
+        elif self.action == ModificationType.AJOUTER:
+            if (
+                self.date_seance is not None
+                or self.nouvelle_date is None
+                or self.type_seance is None
+                or self.distance_km is None
+                or self.description is None
+            ):
+                raise ValueError("Un ajout exige une date et une seance complete.")
+        return self
+
+
+class ChatIntent(StrEnum):
+    """Structured intent used to keep advice separate from plan updates."""
+
+    CONSEIL = "conseil"
+    AJUSTEMENT = "ajustement"
+    CLARIFICATION = "clarification"
+
+
+class PropositionChat(Modele):
+    """Structured LLM proposal; no plan is mutated before validation."""
+
+    intention: ChatIntent
+    reponse: str = Field(min_length=1, max_length=4000)
+    question_clarification: str | None = Field(default=None, max_length=1000)
+    modifications: list[ModificationSeance] = Field(default_factory=list, max_length=14)
+
+    @model_validator(mode="after")
+    def valider_coherence_intention(self) -> "PropositionChat":
+        """Reject contradictory combinations of intent and proposed changes."""
+        if self.intention == ChatIntent.AJUSTEMENT and not self.modifications:
+            raise ValueError("Un ajustement doit inclure au moins une modification.")
+        if self.intention != ChatIntent.AJUSTEMENT and self.modifications:
+            raise ValueError("Seule une intention d'ajustement peut modifier le plan.")
+        if (
+            self.intention == ChatIntent.CLARIFICATION
+            and not self.question_clarification
+        ):
+            raise ValueError("Une clarification doit poser une question.")
+        return self
+
+
+class ChatMessage(Modele):
+    """A persisted message in the running-coach conversation."""
+
+    role: ChatRole
+    content: str = Field(min_length=1, max_length=4000)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class ChatHistoryResponse(Modele):
+    """Recent chat messages returned by the history endpoint."""
+
+    messages: list[ChatMessage]
+
+
+class ChatResponse(Modele):
+    """Coach reply and auditable summary of any plan changes."""
+
+    coach_message: str = Field(min_length=1, max_length=4000)
+    plan_updated: bool
+    changes_summary: str = Field(default="", max_length=2000)
+    modified_sessions: list[Seance] = Field(default_factory=list, max_length=14)
+    clarification_needed: bool = False
+
+    @model_validator(mode="after")
+    def valider_changements(self) -> "ChatResponse":
+        """Keep advice/clarification responses free from plan-change claims."""
+        if self.clarification_needed and self.plan_updated:
+            raise ValueError("Une clarification ne peut pas modifier le plan.")
+        if not self.plan_updated and (self.changes_summary or self.modified_sessions):
+            raise ValueError("Une reponse sans modification ne peut lister des changements.")
+        if self.plan_updated and not self.changes_summary:
+            raise ValueError("Un plan modifie doit inclure un resume des changements.")
+        return self

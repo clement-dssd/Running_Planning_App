@@ -33,8 +33,23 @@ _SEMAINES_ASSIMILEES = {
     TypeSemaine.AFFUTAGE,
     TypeSemaine.ASSIMILATION,
 }
-_TERMES_SANTE = ("douleur", "blessure", "entorse", "tendinite", "fracture")
-_PREFIXES_NEGATION = ("pas de ", "aucune ", "sans ")
+_TERMES_SANTE = (
+    "douleur",
+    "blesse",
+    "blessure",
+    "entorse",
+    "tendinite",
+    "fracture",
+    "mal au",
+    "mal a la",
+)
+_PREFIXES_NEGATION = (
+    "pas de ",
+    "pas ",
+    "aucune ",
+    "aucun ",
+    "sans ",
+)
 _TERMES_FATIGUE = ("fatigue", "epuisement", "courbature", "tres lourd")
 _POIDS_SEANCES = {
     TypeSeance.FOOTING: 1.0,
@@ -216,11 +231,17 @@ def verifier_recuperation(seances: Sequence[Seance]) -> VerificationRecuperation
 def detecter_alerte_sante(note: str) -> AlerteSante:
     """Flag unnegated French pain or injury terms for a cautious response."""
     normalized = _normaliser(note)
-    signal_detecte = any(
-        terme in normalized
-        and not any(f"{prefix}{terme}" in normalized for prefix in _PREFIXES_NEGATION)
-        for terme in _TERMES_SANTE
-    )
+    signal_detecte = False
+    for terme in _TERMES_SANTE:
+        start = normalized.find(terme)
+        while start != -1:
+            preceding = normalized[max(0, start - 24) : start]
+            if not any(preceding.endswith(prefix) for prefix in _PREFIXES_NEGATION):
+                signal_detecte = True
+                break
+            start = normalized.find(terme, start + len(terme))
+        if signal_detecte:
+            break
     return AlerteSante(
         signal_detecte=signal_detecte,
         reduire_ou_arreter=signal_detecte,

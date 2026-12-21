@@ -12,7 +12,17 @@ from uuid import uuid4
 from pydantic import Field
 
 from app.agent import ActionAgent, AgentState, ReponseAgent
-from app.models import Modele, Plan, ProfilCoureur, RetourSeance, SemaineEntrainement
+from app.models import (
+    ChatMessage,
+    ChatRequest,
+    ChatResponse,
+    ChatRole,
+    Modele,
+    Plan,
+    ProfilCoureur,
+    RetourSeance,
+    SemaineEntrainement,
+)
 
 _DEFAULT_DATABASE_PATH = "data/running_coach.db"
 
@@ -117,10 +127,18 @@ class SQLiteStorage:
                     ),
                     UNIQUE (week_number, payload)
                 );
+                CREATE TABLE IF NOT EXISTS messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    role TEXT NOT NULL CHECK (role IN ('user', 'coach')),
+                    content TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
                 CREATE INDEX IF NOT EXISTS idx_session_feedback_session
                     ON session_feedback (session_id);
                 CREATE INDEX IF NOT EXISTS idx_plan_adaptation_week
                     ON plan_adaptation (week_number);
+                CREATE INDEX IF NOT EXISTS idx_messages_created_at
+                    ON messages (id);
                 """
             )
 
@@ -211,6 +229,73 @@ class SQLiteStorage:
         return [
             ReponseAgent.model_validate_json(row["payload"])
             for row in rows
+        ]
+
+    def save_chat_exchange(
+        self,
+        request: ChatRequest,
+        response: ChatResponse,
+        *,
+        plan: Plan | None = None,
+        semaine_courante: SemaineEntrainement | None = None,
+    ) -> None:
+        """Atomically persist both messages and any validated plan update."""
+        if response.plan_updated:
+            if plan is None:
+                raise ValueError("Un plan valide est requis pour enregistrer son ajustement.")
+            self._valider_semaine(plan, semaine_courante)
+        elif plan is not None or semaine_courante is not None:
+            raise ValueError("Un conseil sans ajustement ne doit pas sauvegarder de plan.")
+
+        messages = (
+            ChatMessage(role=ChatRole.USER, content=request.message),
+            ChatMessage(role=ChatRole.COACH, content=response.coach_message),
+        )
+        with self._connection() as connection:
+            if plan is not None:
+                profile_row = connection.execute(
+                    "SELECT payload FROM runner_profile WHERE id = 1"
+                ).fetchone()
+                if (
+                    profile_row is not None
+                    and ProfilCoureur.model_validate_json(profile_row["payload"])
+                    != plan.profil
+                ):
+                    raise ValueError("Le chat ne peut pas modifier le profil coureur.")
+                self._save_profile(connection, plan.profil)
+                self._save_plan(connection, plan, semaine_courante, None)
+            connection.executemany(
+                """
+                INSERT INTO messages (role, content, created_at)
+                VALUES (?, ?, ?)
+                """,
+                [
+                    (
+                        message.role.value,
+                        message.content,
+                        message.created_at.isoformat(),
+                    )
+                    for message in messages
+                ],
+            )
+
+    def get_chat_history(self, limit: int = 50) -> list[ChatMessage]:
+        """Return the most recent messages in chronological order."""
+        if not 1 <= limit <= 200:
+            raise ValueError("La limite d'historique doit etre entre 1 et 200.")
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT role, content, created_at
+                FROM messages
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [
+            ChatMessage.model_validate(dict(row))
+            for row in reversed(rows)
         ]
 
     def save_agent_state(self, state: AgentState) -> None:
