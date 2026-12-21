@@ -160,7 +160,11 @@ def _creer_caller_langchain() -> StructuredCaller:
                     content=(
                         "Respecte strictement le schema structure demande. "
                         "Ne calcule ni allure, ni volume, ni charge; ces calculs "
-                        "sont reserves aux outils Python."
+                        "sont reserves aux outils Python. Pour PropositionChat, "
+                        "ne renseigne profil_initial que si la VMA ou le record "
+                        "recent est explicitement connu; sinon, surtout en cas de "
+                        "clarification, retourne profil_initial=null et ne devine "
+                        "ni ne complete aucune valeur du profil."
                     )
                 ),
                 HumanMessage(content=prompt),

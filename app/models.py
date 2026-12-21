@@ -302,7 +302,13 @@ class PropositionChat(Modele):
     reponse: str = Field(min_length=1, max_length=4000)
     question_clarification: str | None = Field(default=None, max_length=1000)
     modifications: list[ModificationSeance] = Field(default_factory=list, max_length=14)
-    profil_initial: ProfilCoureur | None = None
+    profil_initial: ProfilCoureur | None = Field(
+        default=None,
+        description=(
+            "Profil initial complet, uniquement pour une creation de plan. "
+            "Pour une clarification ou si la VMA/le record recent manque, utiliser null."
+        ),
+    )
 
     @model_validator(mode="after")
     def valider_coherence_intention(self) -> "PropositionChat":
