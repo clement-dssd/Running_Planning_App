@@ -3,9 +3,12 @@
 import sqlite3
 from collections.abc import Callable
 from datetime import date
+from pathlib import Path
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 
 from app.agent import (
@@ -33,6 +36,7 @@ ChatRunner = Callable[
     [AgentState, ChatRequest, list[ChatMessage]],
     ChatAgentResult,
 ]
+_STATIC_DIRECTORY = Path(__file__).parent / "static"
 
 
 class CreationPlanRequest(Modele):
@@ -133,6 +137,15 @@ def create_app(
     application.state.storage = storage
     application.state.agent_runner = agent_runner or executer_agent
     application.state.chat_runner = chat_runner or executer_chat
+    application.mount(
+        "/static",
+        StaticFiles(directory=_STATIC_DIRECTORY),
+        name="static",
+    )
+
+    @application.get("/", include_in_schema=False)
+    def home() -> FileResponse:
+        return FileResponse(_STATIC_DIRECTORY / "index.html")
 
     @application.get("/health", response_model=HealthResponse, tags=["health"])
     def health(

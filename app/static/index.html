@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#ffffff">
+    <meta name="description" content="Discutez avec votre coach running et suivez votre semaine d'entraînement.">
+    <title>Coach Running</title>
+    <link rel="stylesheet" href="/static/styles.css">
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="week-sidebar" aria-labelledby="desktop-week-title">
+        <div class="sidebar-heading">
+          <p class="eyebrow">VOTRE PROGRAMME</p>
+          <h2 id="desktop-week-title">Semaine en cours</h2>
+        </div>
+        <div id="desktop-week" class="week-card" aria-live="polite">
+          <p class="muted">Chargement de votre semaine…</p>
+        </div>
+        <p class="sidebar-note">Un pas après l'autre, à votre rythme.</p>
+      </aside>
+
+      <main class="chat-panel">
+        <header class="topbar">
+          <div class="brand">
+            <span class="brand-icon" aria-hidden="true">
+              <svg viewBox="0 0 32 32" fill="none">
+                <path d="M5 20.5c2.8-.2 5.2-1.6 6.7-4l2.2-3.6 3.4 3.3c1.7 1.7 3.4 2.4 6 2.8 2.6.4 4.7 1.3 4.7 3.8 0 1.7-1.5 2.7-3.8 2.7H7.4C5.2 25.5 4 24.5 4 22.9c0-1 .4-1.8 1-2.4Z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                <path d="m13.9 13.2 2.1-3.7 3.3 4.4 3.5 1.1M7 22h3m4 0h3m4 0h3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </span>
+            <div>
+              <h1>Coach Running</h1>
+              <p>Votre partenaire d'entraînement</p>
+            </div>
+          </div>
+          <span class="online-indicator"><span></span> À vos côtés</span>
+        </header>
+
+        <details class="mobile-week">
+          <summary>
+            <span>
+              <strong>Semaine en cours</strong>
+              <span id="mobile-week-summary" class="summary-preview">Chargement de votre semaine…</span>
+            </span>
+            <span class="summary-chevron" aria-hidden="true">⌄</span>
+          </summary>
+          <div id="mobile-week" class="mobile-week-content" aria-live="polite"></div>
+        </details>
+
+        <section id="conversation" class="conversation" aria-label="Conversation avec le coach" aria-live="polite">
+          <div id="conversation-content" class="conversation-content">
+            <p class="loading-note">Chargement de la conversation…</p>
+          </div>
+        </section>
+
+        <form id="chat-form" class="composer">
+          <div class="composer-inner">
+            <label class="sr-only" for="message-input">Votre message</label>
+            <textarea
+              id="message-input"
+              name="message"
+              rows="1"
+              maxlength="4000"
+              placeholder="Discutez avec votre coach..."
+              autocomplete="off"
+              required
+            ></textarea>
+            <button id="send-button" class="send-button" type="submit" aria-label="Envoyer le message">
+              <span>Envoyer</span>
+              <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                <path d="m17 3-5.7 14-2.8-6.1L2 8.1 17 3Z" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                <path d="m8.5 10.9 4.1-4.1" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+              </svg>
+            </button>
+          </div>
+          <p class="composer-hint">Entrée pour envoyer · Maj + Entrée pour aller à la ligne</p>
+        </form>
+      </main>
+    </div>
+    <script src="/static/app.js" defer></script>
+  </body>
+</html>
