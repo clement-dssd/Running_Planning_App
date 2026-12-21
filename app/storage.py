@@ -238,14 +238,21 @@ class SQLiteStorage:
         *,
         plan: Plan | None = None,
         semaine_courante: SemaineEntrainement | None = None,
+        agent_state: AgentState | None = None,
     ) -> None:
         """Atomically persist both messages and any validated plan update."""
         if response.plan_updated:
             if plan is None:
                 raise ValueError("Un plan valide est requis pour enregistrer son ajustement.")
             self._valider_semaine(plan, semaine_courante)
+            if agent_state is not None and (
+                agent_state.plan != plan or agent_state.profil != plan.profil
+            ):
+                raise ValueError("L'etat agent doit correspondre au plan enregistre.")
         elif plan is not None or semaine_courante is not None:
             raise ValueError("Un conseil sans ajustement ne doit pas sauvegarder de plan.")
+        elif agent_state is not None:
+            raise ValueError("Un conseil sans ajustement ne doit pas sauvegarder d'etat.")
 
         messages = (
             ChatMessage(role=ChatRole.USER, content=request.message),
@@ -253,6 +260,13 @@ class SQLiteStorage:
         )
         with self._connection() as connection:
             if plan is not None:
+                existing_plan = connection.execute(
+                    "SELECT 1 FROM training_plan WHERE id = 1"
+                ).fetchone()
+                if existing_plan is None and agent_state is None:
+                    raise ValueError(
+                        "Un etat agent est requis pour creer le plan initial."
+                    )
                 profile_row = connection.execute(
                     "SELECT payload FROM runner_profile WHERE id = 1"
                 ).fetchone()
@@ -264,6 +278,20 @@ class SQLiteStorage:
                     raise ValueError("Le chat ne peut pas modifier le profil coureur.")
                 self._save_profile(connection, plan.profil)
                 self._save_plan(connection, plan, semaine_courante, None)
+                if agent_state is not None:
+                    metadata = _AgentMetadata(
+                        date_debut=agent_state.date_debut,
+                        volume_base_hebdomadaire_km=agent_state.volume_base_hebdomadaire_km,
+                        validation_explicite_charge=agent_state.validation_explicite_charge,
+                    )
+                    connection.execute(
+                        """
+                        INSERT INTO agent_metadata (id, payload)
+                        VALUES (1, ?)
+                        ON CONFLICT(id) DO UPDATE SET payload = excluded.payload
+                        """,
+                        (metadata.model_dump_json(),),
+                    )
             connection.executemany(
                 """
                 INSERT INTO messages (role, content, created_at)
@@ -300,7 +328,9 @@ class SQLiteStorage:
 
     def save_agent_state(self, state: AgentState) -> None:
         """Persist a complete agent state and its new history atomically."""
-        if state.plan is not None and state.plan.profil != state.profil:
+        if state.plan is not None and (
+            state.profil is None or state.plan.profil != state.profil
+        ):
             raise ValueError("Le profil de l'etat doit correspondre au profil du plan.")
         self._valider_semaine(state.plan, state.semaine_courante)
         metadata = _AgentMetadata(
@@ -309,7 +339,8 @@ class SQLiteStorage:
             validation_explicite_charge=state.validation_explicite_charge,
         )
         with self._connection() as connection:
-            self._save_profile(connection, state.profil)
+            if state.profil is not None:
+                self._save_profile(connection, state.profil)
             connection.execute(
                 """
                 INSERT INTO agent_metadata (id, payload)
@@ -405,6 +436,11 @@ class SQLiteStorage:
                 else False
             ),
         )
+
+    def load_chat_state(self) -> AgentState:
+        """Return persisted agent state or an empty state for a new chat."""
+        state = self.load_agent_state()
+        return state if state is not None else AgentState()
 
     @staticmethod
     def _save_profile(

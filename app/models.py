@@ -292,6 +292,7 @@ class ChatIntent(StrEnum):
     CONSEIL = "conseil"
     AJUSTEMENT = "ajustement"
     CLARIFICATION = "clarification"
+    CREATION_PLAN = "creation_plan"
 
 
 class PropositionChat(Modele):
@@ -301,19 +302,35 @@ class PropositionChat(Modele):
     reponse: str = Field(min_length=1, max_length=4000)
     question_clarification: str | None = Field(default=None, max_length=1000)
     modifications: list[ModificationSeance] = Field(default_factory=list, max_length=14)
+    profil_initial: ProfilCoureur | None = None
 
     @model_validator(mode="after")
     def valider_coherence_intention(self) -> "PropositionChat":
         """Reject contradictory combinations of intent and proposed changes."""
-        if self.intention == ChatIntent.AJUSTEMENT and not self.modifications:
-            raise ValueError("Un ajustement doit inclure au moins une modification.")
-        if self.intention != ChatIntent.AJUSTEMENT and self.modifications:
+        if self.intention == ChatIntent.AJUSTEMENT:
+            if not self.modifications:
+                raise ValueError("Un ajustement doit inclure au moins une modification.")
+            if self.profil_initial is not None:
+                raise ValueError("Un ajustement ne peut pas definir de profil initial.")
+        elif self.modifications:
             raise ValueError("Seule une intention d'ajustement peut modifier le plan.")
+        if self.intention == ChatIntent.CREATION_PLAN and self.profil_initial is None:
+            raise ValueError("La creation d'un plan exige un profil complet.")
+        if (
+            self.intention != ChatIntent.CREATION_PLAN
+            and self.profil_initial is not None
+        ):
+            raise ValueError("Seule la creation d'un plan accepte un profil initial.")
         if (
             self.intention == ChatIntent.CLARIFICATION
             and not self.question_clarification
         ):
             raise ValueError("Une clarification doit poser une question.")
+        if (
+            self.intention == ChatIntent.CREATION_PLAN
+            and self.question_clarification is not None
+        ):
+            raise ValueError("Une creation de plan ne peut pas demander de clarification.")
         return self
 
 

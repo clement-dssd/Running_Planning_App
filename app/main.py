@@ -312,7 +312,7 @@ def create_app(
         runner: Annotated[ChatRunner, Depends(_get_chat_runner)],
     ) -> ChatResponse:
         try:
-            state = repository.load_agent_state()
+            state = repository.load_chat_state()
             history = repository.get_chat_history(limit=12)
         except ValueError as error:
             raise HTTPException(
@@ -324,11 +324,6 @@ def create_app(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Le stockage SQLite est indisponible.",
             ) from error
-        if state is None or state.plan is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Aucun plan n'est disponible pour discuter avec le coach.",
-            )
         try:
             result = runner(state, payload, history)
         except ValueError as error:
@@ -343,21 +338,30 @@ def create_app(
             ) from error
 
         updated_state = result.agent_state
-        if updated_state.profil != state.profil:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="Le chat ne peut pas modifier le profil coureur.",
-            )
-        if (
-            result.response.plan_updated
-            and (
-                updated_state.plan is None
-                or updated_state.plan.profil != state.profil
-            )
+        if state.plan is not None:
+            if updated_state.profil != state.profil:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="Le chat ne peut pas modifier le profil coureur.",
+                )
+            if (
+                result.response.plan_updated
+                and (
+                    updated_state.plan is None
+                    or updated_state.plan.profil != state.profil
+                )
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="Le chat ne peut pas remplacer le plan ou le profil coureur.",
+                )
+        elif result.response.plan_updated and (
+            updated_state.plan is None
+            or updated_state.profil != updated_state.plan.profil
         ):
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="Le chat ne peut pas remplacer le plan ou le profil coureur.",
+                detail="La creation initiale doit fournir un profil et un plan valides.",
             )
         try:
             repository.save_chat_exchange(
@@ -369,6 +373,7 @@ def create_app(
                     if result.response.plan_updated
                     else None
                 ),
+                agent_state=updated_state if result.response.plan_updated else None,
             )
         except ValueError as error:
             raise HTTPException(

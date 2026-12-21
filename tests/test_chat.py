@@ -9,6 +9,7 @@ from pydantic import BaseModel
 from app.agent import (
     AgentState,
     ChatAgentResult,
+    _BrouillonSemaine,
     _risque_sante,
     executer_chat,
 )
@@ -289,6 +290,130 @@ def test_chat_endpoint_persists_conversation_and_adjusted_plan(
     assert restored is not None
     assert restored.semaines[1].seances[0].distance_km == 4
     storage.close()
+
+
+def test_chat_creates_initial_plan_from_empty_database(tmp_path) -> None:
+    storage = SQLiteStorage(tmp_path / "initial-chat-plan.db")
+    profile = ProfilCoureur(
+        objectif=DistanceObjectif.DIX_KM,
+        nombre_semaines=4,
+        vma_kmh=14,
+        seances_par_semaine=2,
+        jours_preferes=[JourSemaine.LUNDI, JourSemaine.JEUDI],
+    )
+    proposal = PropositionChat(
+        intention=ChatIntent.CREATION_PLAN,
+        reponse="J’ai préparé ton plan de course.",
+        profil_initial=profile,
+    )
+
+    def caller(schema: type[BaseModel], prompt: str) -> BaseModel:
+        if schema is PropositionChat:
+            return proposal
+        if schema is _BrouillonSemaine:
+            return schema.model_validate(
+                {
+                    "seances": [
+                        {
+                            "jour": "lundi",
+                            "type_seance": "footing",
+                            "description": "Footing facile",
+                        },
+                        {
+                            "jour": "jeudi",
+                            "type_seance": "sortie_longue",
+                            "description": "Sortie longue progressive",
+                        },
+                    ]
+                }
+            )
+        raise AssertionError(f"Unexpected structured schema: {schema}")
+
+    def runner(
+        agent_state: AgentState,
+        request: ChatRequest,
+        history: list[ChatMessage],
+    ) -> ChatAgentResult:
+        return executer_chat(agent_state, request, history, structured_caller=caller)
+
+    assert storage.load_chat_state().plan is None
+    with TestClient(create_app(storage=storage, chat_runner=runner)) as client:
+        response = client.post(
+            "/chat",
+            json={
+                "message": (
+                    "Je prépare un 10 km dans 4 semaines, ma VMA est de 14 km/h. "
+                    "Je peux courir lundi et jeudi."
+                )
+            },
+        )
+        history = client.get("/chat/history").json()["messages"]
+
+    saved_plan = storage.get_plan()
+    restored_state = storage.load_agent_state()
+    assert response.status_code == 200
+    assert response.json()["plan_updated"]
+    assert response.json()["changes_summary"]
+    assert response.json()["modified_sessions"]
+    assert saved_plan is not None
+    assert saved_plan.profil == profile
+    assert len(saved_plan.semaines) == 4
+    assert restored_state is not None
+    assert restored_state.date_debut == date.today()
+    assert [message["role"] for message in history] == ["user", "coach"]
+    storage.close()
+
+
+def test_chat_asks_for_profile_details_before_initial_plan(tmp_path) -> None:
+    storage = SQLiteStorage(tmp_path / "clarify-initial-chat.db")
+    proposal = PropositionChat(
+        intention=ChatIntent.CLARIFICATION,
+        reponse="Je peux préparer ton plan.",
+        question_clarification="Quel est ton objectif et ta VMA ou ton record récent ?",
+    )
+
+    def runner(
+        agent_state: AgentState,
+        request: ChatRequest,
+        history: list[ChatMessage],
+    ) -> ChatAgentResult:
+        return executer_chat(
+            agent_state,
+            request,
+            history,
+            structured_caller=_caller_for(proposal),
+        )
+
+    with TestClient(create_app(storage=storage, chat_runner=runner)) as client:
+        response = client.post("/chat", json={"message": "Je veux commencer à courir."})
+
+    assert response.status_code == 200
+    assert response.json()["clarification_needed"]
+    assert not response.json()["plan_updated"]
+    assert storage.get_plan() is None
+    assert storage.get_profile() is None
+    assert len(storage.get_chat_history()) == 2
+    storage.close()
+
+
+def test_chat_does_not_replace_existing_plan_with_initial_creation_request() -> None:
+    state = _state()
+    original_plan = state.plan.model_copy(deep=True)
+    proposal = PropositionChat(
+        intention=ChatIntent.CREATION_PLAN,
+        reponse="Je vais créer un nouveau plan.",
+        profil_initial=state.profil,
+    )
+
+    result = executer_chat(
+        state,
+        ChatRequest(message="Recommence mon plan."),
+        structured_caller=_caller_for(proposal),
+    )
+
+    assert result.response.clarification_needed
+    assert not result.response.plan_updated
+    assert result.agent_state.plan == original_plan
 
 
 def test_invalid_proposal_does_not_write_messages_or_update_plan(tmp_path) -> None:
