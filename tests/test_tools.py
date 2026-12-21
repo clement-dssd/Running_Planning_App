@@ -20,6 +20,7 @@ from app.tools.running_calc import (
     calculer_volume_hebdomadaire,
     calculer_vma_depuis_record,
     detecter_alerte_sante,
+    formater_allure_min_km,
     repartir_volume,
     verifier_progression_volume,
     verifier_recuperation,
@@ -35,6 +36,14 @@ def test_calculer_allures_convertit_vma_en_secondes_par_kilometre() -> None:
     assert zones.seuil.allure_max_sec_km == 300
     assert zones.vma.allure_min_sec_km == 240
     assert zones.vma.allure_max_sec_km == 267
+
+
+@pytest.mark.parametrize(
+    ("allure_sec_km", "expected"),
+    [(270, "4:30/km"), (335, "5:35/km"), (60, "1:00/km")],
+)
+def test_formater_allure_min_km(allure_sec_km: int, expected: str) -> None:
+    assert formater_allure_min_km(allure_sec_km) == expected
 
 
 @pytest.mark.parametrize("vma_kmh", [0, -1, float("inf"), float("nan")])

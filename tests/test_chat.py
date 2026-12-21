@@ -249,6 +249,41 @@ def test_chat_requests_clarification_when_adjustment_breaks_recovery() -> None:
     assert result.agent_state.plan == state.plan
 
 
+def test_chat_replacement_adds_tool_calculated_pace_to_session_description() -> None:
+    state = _state()
+    proposal = PropositionChat(
+        intention=ChatIntent.AJUSTEMENT,
+        reponse="J’ai remplacé la séance par du fractionné.",
+        modifications=[
+            ModificationSeance(
+                action=ModificationType.REMPLACER,
+                date_seance=date(2026, 1, 12),
+                type_seance=TypeSeance.FRACTIONNE,
+                distance_km=4,
+                description=(
+                    "Échauffement 15 min + 6 x 400 m "
+                    "(récupération 45 s trot) + retour au calme 10 min"
+                ),
+            )
+        ],
+    )
+
+    result = executer_chat(
+        state,
+        ChatRequest(message="Remplace lundi par une séance de fractionné."),
+        structured_caller=_caller_for(proposal),
+    )
+
+    assert result.response.plan_updated
+    assert result.agent_state.plan is not None
+    description = result.agent_state.plan.semaines[1].seances[0].description
+    assert "6 x 400 m" in description
+    assert "retour au calme 10 min" in description
+    assert "allure cible VMA " in description
+    assert "/km" in description
+    assert "s/km" not in description
+
+
 def test_chat_endpoint_persists_conversation_and_adjusted_plan(
     tmp_path,
 ) -> None:

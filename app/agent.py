@@ -2,6 +2,7 @@
 
 import math
 import os
+import re
 from collections.abc import Callable
 from datetime import date, timedelta
 from enum import StrEnum
@@ -44,6 +45,7 @@ from app.tools.running_calc import (
     calculer_volume_hebdomadaire,
     detecter_alerte_sante,
     evaluer_retour,
+    formater_allure_min_km,
     repartir_volume,
     verifier_progression_volume,
     verifier_recuperation,
@@ -165,7 +167,16 @@ def _creer_caller_langchain() -> StructuredCaller:
                         "ne renseigne profil_initial que si la VMA ou le record "
                         "recent est explicitement connu; sinon, surtout en cas de "
                         "clarification, retourne profil_initial=null et ne devine "
-                        "ni ne complete aucune valeur du profil."
+                        "ni ne complete aucune valeur du profil. Dans toute "
+                        "reponse textuelle et toute description de seance, exprime "
+                        "les allures uniquement au format m:ss/km, jamais en s/km. "
+                        "Les seances doivent etre directement actionnables: footing "
+                        "et sortie longue avec distance ou duree; VMA avec "
+                        "echauffement, repetitions x distance/duree, recuperation "
+                        "(duree et nature) et retour au calme; allure specifique/"
+                        "seuil avec echauffement, blocs x distance/duree, "
+                        "recuperation et retour au calme. N'invente aucune allure "
+                        "cible: les outils Python l'ajoutent."
                     )
                 ),
                 HumanMessage(content=prompt),
@@ -187,6 +198,15 @@ def _nombre_semaines(profil: ProfilCoureur, debut: date) -> int:
     return semaines
 
 
+def _calculer_zones_profil(profil: ProfilCoureur) -> ZonesAllure:
+    """Derive pace zones from the runner's declared fitness baseline."""
+    if profil.vma_kmh is not None:
+        return calculer_allures(profil.vma_kmh)
+    if profil.record_recent is not None:
+        return calculer_allures_depuis_record(profil.record_recent)
+    raise ValueError("Une VMA ou un record recent est necessaire.")
+
+
 def _date_seance(debut_semaine: date, jour: JourSemaine) -> date:
     decalage = (_JOURS_PYTHON[jour] - debut_semaine.weekday()) % 7
     return debut_semaine + timedelta(days=decalage)
@@ -204,10 +224,10 @@ def _valider_brouillon(
     if not set(jours).issubset(profil.jours_preferes):
         raise ValueError("Le LLM a propose un jour non disponible.")
     if any(
-        any(caractere.isdigit() for caractere in seance.description)
+        "/km" in seance.description.lower()
         for seance in brouillon.seances
     ):
-        raise ValueError("Les descriptions du LLM ne doivent pas contenir de valeurs numeriques.")
+        raise ValueError("Les allures cibles sont ajoutees par les outils Python.")
 
 
 def _construire_plan(
@@ -259,6 +279,7 @@ def _construire_plan(
                     seance.description,
                     seance.type_seance,
                     zones,
+                    distance,
                 ),
             )
             for seance, distance in zip(
@@ -292,7 +313,14 @@ def _description_avec_allure(
     description: str,
     type_seance: TypeSeance,
     zones: ZonesAllure,
+    distance_km: float,
 ) -> str:
+    if re.search(
+        r"(?:\d+(?:[.,]\d+)?\s*s/km|\d{1,2}:\d{2}\s*/km)",
+        description,
+        re.I,
+    ):
+        raise ValueError("Les allures cibles sont ajoutees par les outils Python.")
     if type_seance == TypeSeance.FRACTIONNE:
         label = "VMA"
         plage = zones.vma
@@ -302,8 +330,23 @@ def _description_avec_allure(
     else:
         label = "EF"
         plage = zones.endurance_fondamentale
-    allure = f"{label}: {plage.allure_min_sec_km}-{plage.allure_max_sec_km} s/km"
-    return f"{description[:400]} (allure calculee: {allure})."
+    allure = (
+        f"{formater_allure_min_km(plage.allure_min_sec_km)}–"
+        f"{formater_allure_min_km(plage.allure_max_sec_km)}"
+    )
+    consigne = description.strip().rstrip(".")[:350]
+    if type_seance in {
+        TypeSeance.FOOTING,
+        TypeSeance.SORTIE_LONGUE,
+        TypeSeance.RECUPERATION,
+    }:
+        return (
+            f"{consigne} — {distance_km:g} km à {label} {allure}."
+        )
+    return (
+        f"{consigne} — volume total {distance_km:g} km; "
+        f"allure cible {label} {allure}."
+    )
 
 
 def creer_agent(
@@ -332,20 +375,21 @@ def creer_agent(
         if state.profil is None:
             raise ValueError("Un profil coureur complet est necessaire pour creer un plan.")
         _nombre_semaines(state.profil, state.date_debut)
-        if state.profil.vma_kmh is not None:
-            zones = calculer_allures(state.profil.vma_kmh)
-        elif state.profil.record_recent is not None:
-            zones = calculer_allures_depuis_record(state.profil.record_recent)
-        else:
-            raise ValueError("Une VMA ou un record recent est necessaire.")
+        zones = _calculer_zones_profil(state.profil)
         prompt = (
             "Propose un modele hebdomadaire pour ce profil de course a pied. "
             "Respecte strictement les jours preferes et le nombre de seances. "
             "Alterne footing, fractionne, allure specifique, sortie longue et "
             "recuperation selon le niveau et l'objectif. Evite deux seances "
-            "intenses consecutives. Pour chaque seance, donne uniquement le jour, "
-            "le type et une description courte sans chiffres, distance, duree, "
-            "allure ou volume. Les calculs seront faits par les outils Python.\n"
+            "intenses consecutives. Pour chaque seance, donne le jour, le type et "
+            "une description concrete et actionnable. Footing/sortie longue: "
+            "indiquer une duree ou une structure facile; fractionne VMA: "
+            "echauffement, repetitions (nombre x distance ou duree), recuperation "
+            "(duree et nature) et retour au calme; allure specifique/seuil: "
+            "echauffement, blocs (nombre x distance ou duree), recuperation et "
+            "retour au calme. Tu peux preciser les repetitions et recuperations, "
+            "mais n'indique aucune allure cible ni volume total: les outils "
+            "Python calculent les distances et ajoutent les allures en m:ss/km.\n"
             f"Objectif: {state.profil.objectif.value}\n"
             f"Seances par semaine: {state.profil.seances_par_semaine}\n"
             "Jours preferes: "
@@ -592,7 +636,11 @@ def _construire_prompt_chat(
         "pas +10% de volume hebdomadaire hors semaine de reprise/affutage/"
         "assimilation. Ne propose aucune allure ou distance devinee; indique une "
         "distance seulement si l'utilisateur la demande ou si elle est deja dans "
-        "le plan. Pour toute ambiguite, pose une question et n'inclus aucune modification.\n"
+        "le plan. Toutes les allures exprimees dans la reponse ou une description "
+        "de seance doivent etre en m:ss/km, jamais en s/km. Une seance remplacee "
+        "ou ajoutee doit inclure son echauffement, ses repetitions/blocs, la "
+        "recuperation et le retour au calme, sans allure cible inventee. Pour toute "
+        "ambiguite, pose une question et n'inclus aucune modification.\n"
         f"Profil: {state.profil.model_dump_json() if state.profil is not None else 'aucun'}\n"
         f"Debut du plan: {state.date_debut.isoformat()}\n"
         f"Semaines pertinentes: {[week.model_dump(mode='json') for week in weeks]}\n"
@@ -640,6 +688,7 @@ def appliquer_modifications_chat(
     descriptions: list[str] = []
     modified_sessions: list[Seance] = []
     semaines_modifiees: set[int] = set()
+    zones = _calculer_zones_profil(plan.profil)
 
     for modification in modifications:
         cible_date = modification.date_seance
@@ -697,7 +746,12 @@ def appliquer_modifications_chat(
                 assert modification.description is not None
                 cible.type_seance = modification.type_seance
                 cible.distance_km = modification.distance_km
-                cible.description = modification.description
+                cible.description = _description_avec_allure(
+                    modification.description,
+                    modification.type_seance,
+                    zones,
+                    modification.distance_km,
+                )
                 descriptions.append(f"{cible_date.isoformat()} remplacee")
             elif modification.action == ModificationType.REPOS:
                 semaine_copie.seances.remove(cible)
@@ -721,7 +775,12 @@ def appliquer_modifications_chat(
                 date=modification.nouvelle_date,
                 type_seance=modification.type_seance,
                 distance_km=modification.distance_km,
-                description=modification.description,
+                description=_description_avec_allure(
+                    modification.description,
+                    modification.type_seance,
+                    zones,
+                    modification.distance_km,
+                ),
             )
             semaine_copie.seances.append(new_session)
             semaines_modifiees.add(semaine.numero)

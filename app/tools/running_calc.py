@@ -60,6 +60,14 @@ _POIDS_SEANCES = {
 }
 
 
+def formater_allure_min_km(allure_sec_km: int) -> str:
+    """Format a pace in seconds per kilometer as m:ss/km."""
+    if allure_sec_km < 0:
+        raise ValueError("L'allure doit etre positive ou nulle.")
+    minutes, secondes = divmod(allure_sec_km, 60)
+    return f"{minutes}:{secondes:02d}/km"
+
+
 def _plage_depuis_vma(vma_kmh: float, fraction_min: float, fraction_max: float) -> PlageAllure:
     """Convert speed fractions of VMA into ascending pace limits."""
     allure_min = round(3600 / (vma_kmh * fraction_max))
