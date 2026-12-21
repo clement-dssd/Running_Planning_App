@@ -11,7 +11,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import Runnable
 from langgraph.graph import END, START, StateGraph
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.models import (
     AlerteSante,
@@ -82,7 +82,7 @@ class ReponseAgent(Modele):
 class AgentState(Modele):
     """Validated state passed between LangGraph nodes."""
 
-    profil: ProfilCoureur
+    profil: ProfilCoureur | None = None
     plan: Plan | None = None
     semaine_courante: SemaineEntrainement | None = None
     historique_retours: list[RetourSeance] = Field(default_factory=list)
@@ -101,6 +101,13 @@ class AgentState(Modele):
         description="Volume de depart prudent en km/semaine, ajustable par l'appelant.",
     )
 
+    @model_validator(mode="after")
+    def valider_profil_du_plan(self) -> "AgentState":
+        """Require a profile whenever the state contains a training plan."""
+        if self.plan is not None and self.plan.profil != self.profil:
+            raise ValueError("Le profil de l'etat doit correspondre au profil du plan.")
+        return self
+
 
 class _BrouillonSeance(Modele):
     """LLM-generated session kind and short, non-numerical title."""
@@ -117,7 +124,7 @@ class _BrouillonSemaine(Modele):
 
 
 class _AgentInput(TypedDict):
-    profil: ProfilCoureur
+    profil: ProfilCoureur | None
     plan: Plan | None
     semaine_courante: SemaineEntrainement | None
     historique_retours: list[RetourSeance]
@@ -317,6 +324,8 @@ def creer_agent(
         return "repondre"
 
     def generer_plan(state: AgentState) -> dict[str, object]:
+        if state.profil is None:
+            raise ValueError("Un profil coureur complet est necessaire pour creer un plan.")
         _nombre_semaines(state.profil, state.date_debut)
         if state.profil.vma_kmh is not None:
             zones = calculer_allures(state.profil.vma_kmh)
@@ -537,7 +546,13 @@ def _construire_prompt_chat(
     )
     return (
         "Tu es un coach running prudent. Reponds en francais, simplement. "
-        "Decide entre conseil pur, ajustement cible, ou clarification. "
+        "Decide entre conseil pur, ajustement cible, creation_plan, ou clarification. "
+        "Sans plan existant, propose creation_plan avec profil_initial uniquement "
+        "si toutes les informations essentielles sont presentes: objectif, date "
+        "ou duree, VMA ou record recent, nombre de seances et jours disponibles. "
+        "Sinon, demande une clarification precise sur les informations manquantes "
+        "et ne propose aucune modification. Avec un plan existant, ne le remplace "
+        "jamais et ne le supprime jamais: propose seulement des changements cibles.\n"
         "Une demande de blessure, douleur, report incertain ou indisponibilite "
         "ambigue doit conduire a une clarification et aucun changement. "
         "Ne modifie que les dates explicitement concernees et les seances utiles "
@@ -549,7 +564,7 @@ def _construire_prompt_chat(
         "assimilation. Ne propose aucune allure ou distance devinee; indique une "
         "distance seulement si l'utilisateur la demande ou si elle est deja dans "
         "le plan. Pour toute ambiguite, pose une question et n'inclus aucune modification.\n"
-        f"Profil: {state.profil.model_dump_json()}\n"
+        f"Profil: {state.profil.model_dump_json() if state.profil is not None else 'aucun'}\n"
         f"Debut du plan: {state.date_debut.isoformat()}\n"
         f"Semaines pertinentes: {[week.model_dump(mode='json') for week in weeks]}\n"
         "Conversation recente: "
@@ -771,12 +786,25 @@ def executer_chat(
             proposal = PropositionChat.model_validate(
                 call_structured(PropositionChat, prompt)
             )
-        if current.agent_state.plan is None and proposal.modifications:
+        if current.agent_state.plan is None and proposal.intention == ChatIntent.AJUSTEMENT:
             proposal = PropositionChat(
                 intention=ChatIntent.CLARIFICATION,
-                reponse="Je n'ai pas de plan enregistre a ajuster.",
+                reponse="Je n'ai pas encore de plan enregistré.",
                 question_clarification=(
-                    "Souhaites-tu d'abord creer un plan d'entrainement?"
+                    "Souhaites-tu créer un plan ? Pour le préparer, indique ton "
+                    "objectif, ton niveau (VMA ou record récent), la durée visée, "
+                    "le nombre de séances et tes jours disponibles."
+                ),
+            )
+        elif (
+            current.agent_state.plan is not None
+            and proposal.intention == ChatIntent.CREATION_PLAN
+        ):
+            proposal = PropositionChat(
+                intention=ChatIntent.CLARIFICATION,
+                reponse="Je conserve ton plan actuel et ne le remplace pas.",
+                question_clarification=(
+                    "Souhaites-tu plutôt un ajustement ciblé de certaines séances ?"
                 ),
             )
         return {"proposition": proposal}
@@ -785,6 +813,42 @@ def executer_chat(
         proposal = current.proposition
         if proposal is None:
             raise ValueError("La proposition de chat est absente.")
+        if proposal.intention == ChatIntent.CREATION_PLAN:
+            if current.agent_state.plan is not None or proposal.profil_initial is None:
+                raise ValueError("La creation initiale exige l'absence de plan et un profil valide.")
+            initial_state = current.agent_state.model_copy(
+                update={
+                    "profil": proposal.profil_initial,
+                    "message_utilisateur": current.message.message,
+                    "plan": None,
+                    "semaine_courante": None,
+                    "reponse": None,
+                },
+                deep=True,
+            )
+            generated_state = executer_agent(
+                initial_state,
+                structured_caller=call_structured,
+            )
+            plan = generated_state.plan
+            current_week = generated_state.semaine_courante
+            if plan is None or current_week is None:
+                raise ValueError("La generation n'a pas produit de plan exploitable.")
+            response = ChatResponse(
+                coach_message=proposal.reponse,
+                plan_updated=True,
+                changes_summary=(
+                    f"Plan initial de {len(plan.semaines)} semaines créé; "
+                    "la première semaine est prête."
+                ),
+                modified_sessions=current_week.seances,
+            )
+            return {
+                "resultat": ChatAgentResult(
+                    response=response,
+                    agent_state=generated_state,
+                )
+            }
         if proposal.intention != ChatIntent.AJUSTEMENT:
             question = (
                 f"\n{proposal.question_clarification}"
