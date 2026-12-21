@@ -67,6 +67,29 @@ function displayDate(value) {
   return new Intl.DateTimeFormat("fr-FR", { weekday: "long", day: "numeric", month: "long" }).format(date);
 }
 
+function formaterAllure(secondsPerKm) {
+  const totalSeconds = Math.round(Number(secondsPerKm));
+  if (!Number.isFinite(totalSeconds) || totalSeconds < 0) {
+    return "—";
+  }
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = String(totalSeconds % 60).padStart(2, "0");
+  return `${minutes}:${seconds}/km`;
+}
+
+function formaterAllures(description) {
+  return description
+    .replace(
+      /(\d+(?:[.,]\d+)?)\s*-\s*(\d+(?:[.,]\d+)?)\s*s\/km/gi,
+      (_match, minimum, maximum) =>
+        `${formaterAllure(minimum.replace(",", "."))}–${formaterAllure(maximum.replace(",", "."))}`,
+    )
+    .replace(
+      /(\d+(?:[.,]\d+)?)\s*s\/km/gi,
+      (_match, seconds) => formaterAllure(seconds.replace(",", ".")),
+    );
+}
+
 function displaySession(session) {
   const item = document.createElement("article");
   item.className = "session-item";
@@ -90,10 +113,7 @@ function displaySession(session) {
 
   const pace = document.createElement("p");
   pace.className = "session-description";
-  const paceMatch = session.description.match(/allure (?:calculée|calculee|cible)\s*:\s*([^)]+)/i);
-  pace.textContent = paceMatch
-    ? `Allure cible · ${paceMatch[1].trim()}`
-    : `Consigne · ${session.description}`;
+  pace.textContent = formaterAllures(session.description);
   item.append(pace);
 
   return item;

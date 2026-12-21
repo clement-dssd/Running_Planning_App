@@ -49,7 +49,10 @@ def _brouillon() -> _BrouillonSemaine:
             _BrouillonSeance(
                 jour=JourSemaine.MERCREDI,
                 type_seance=TypeSeance.FRACTIONNE,
-                description="Intervalles",
+                description=(
+                    "Échauffement 15 min + 2 x 6 x 400 m "
+                    "(récupération 45 s trot) + retour au calme 10 min"
+                ),
             ),
             _BrouillonSeance(
                 jour=JourSemaine.VENDREDI,
@@ -61,7 +64,7 @@ def _brouillon() -> _BrouillonSemaine:
 
 
 def _caller(schema: type[BaseModel], prompt: str) -> BaseModel:
-    assert "sans chiffres, distance, duree, allure ou volume" in prompt
+    assert "description concrete et actionnable" in prompt
     if schema is _BrouillonSemaine:
         return _brouillon()
     raise AssertionError(f"Schema inattendu: {schema.__name__}")
@@ -84,7 +87,12 @@ def test_agent_genere_plan_et_calcule_distances_et_allures() -> None:
     assert len(result.plan.semaines) == 4
     assert result.semaine_courante is not None
     assert sum(session.distance_km for session in result.semaine_courante.seances) == 18
-    assert all("allure calculee" in session.description for session in result.semaine_courante.seances)
+    assert all("/km" in session.description for session in result.semaine_courante.seances)
+    assert all("s/km" not in session.description for session in result.semaine_courante.seances)
+    assert "km à EF " in result.semaine_courante.seances[0].description
+    assert "2 x 6 x 400 m" in result.semaine_courante.seances[1].description
+    assert "récupération 45 s trot" in result.semaine_courante.seances[1].description
+    assert "retour au calme 10 min" in result.semaine_courante.seances[1].description
     assert result.plan.semaines[3].type_semaine == TypeSemaine.AFFUTAGE
 
 
@@ -276,13 +284,13 @@ def test_agent_planifie_avant_la_date_objectif() -> None:
     assert sum(session.distance_km for session in result.plan.semaines[0].seances) == 6
 
 
-def test_agent_refuse_des_chiffres_proposes_par_le_llm() -> None:
-    def numeric_caller(schema: type[BaseModel], prompt: str) -> BaseModel:
+def test_agent_refuse_allures_cibles_proposees_par_le_llm() -> None:
+    def pace_caller(schema: type[BaseModel], prompt: str) -> BaseModel:
         draft = _brouillon()
-        draft.seances[0].description = "Footing de 5 km"
+        draft.seances[0].description = "Footing à 4:30/km"
         return draft
 
     state = AgentState(profil=_profil(), date_debut=date(2026, 1, 5))
 
-    with pytest.raises(ValueError, match="valeurs numeriques"):
-        creer_agent(numeric_caller).invoke(state.model_dump())
+    with pytest.raises(ValueError, match="allures cibles"):
+        creer_agent(pace_caller).invoke(state.model_dump())

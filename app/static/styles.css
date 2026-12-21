@@ -101,8 +101,13 @@ textarea {
 .session-description {
   margin: 3px 0 0;
   color: var(--text-muted);
-  font-size: 0.78rem;
+  font-size: 0.76rem;
   line-height: 1.5;
+}
+
+.session-description {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
 }
 
 .sidebar-note {
