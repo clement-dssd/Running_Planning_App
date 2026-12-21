@@ -146,6 +146,17 @@ def test_health_reports_ready_storage(client: TestClient) -> None:
     assert response.json() == {"status": "ok", "storage": "ok"}
 
 
+def test_root_serves_chat_interface_and_static_assets(client: TestClient) -> None:
+    response = client.get("/")
+
+    assert response.status_code == 200
+    assert "text/html" in response.headers["content-type"]
+    assert "<title>Coach Running</title>" in response.text
+    assert client.get("/static/styles.css").status_code == 200
+    assert client.get("/static/app.js").status_code == 200
+    assert client.get("/health").status_code == 200
+
+
 def test_create_plan_persists_profile_and_plan(client: TestClient) -> None:
     response = client.post(
         "/plans",
