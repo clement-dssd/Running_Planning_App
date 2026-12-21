@@ -3,6 +3,7 @@
 from datetime import date
 
 import pytest
+from langchain_core.messages import BaseMessage
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
@@ -10,6 +11,7 @@ from app.agent import (
     AgentState,
     ChatAgentResult,
     _BrouillonSemaine,
+    _creer_caller_langchain,
     _risque_sante,
     executer_chat,
 )
@@ -394,6 +396,55 @@ def test_chat_asks_for_profile_details_before_initial_plan(tmp_path) -> None:
     assert storage.get_profile() is None
     assert len(storage.get_chat_history()) == 2
     storage.close()
+
+
+def test_chat_clarification_keeps_unknown_initial_profile_null(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_system_messages: list[str] = []
+
+    class FakeStructuredModel:
+        def invoke(self, messages: list[BaseMessage]) -> dict[str, object]:
+            captured_system_messages.append(str(messages[0].content))
+            return {
+                "intention": "clarification",
+                "reponse": "Je peux préparer ton plan.",
+                "question_clarification": "Quelle est ta VMA ou ton record récent ?",
+                "profil_initial": None,
+            }
+
+    class FakeModel:
+        def with_structured_output(
+            self,
+            schema: type[BaseModel],
+        ) -> FakeStructuredModel:
+            assert schema is PropositionChat
+            return FakeStructuredModel()
+
+    def fake_init_chat_model(
+        model_name: str,
+        *,
+        model_provider: str,
+        temperature: float,
+    ) -> FakeModel:
+        return FakeModel()
+
+    monkeypatch.setattr(
+        "langchain.chat_models.init_chat_model",
+        fake_init_chat_model,
+    )
+    result = executer_chat(
+        AgentState(),
+        ChatRequest(message="Je voudrais un plan de course."),
+        structured_caller=_creer_caller_langchain(),
+    )
+
+    assert result.response.clarification_needed
+    assert not result.response.plan_updated
+    assert result.agent_state.profil is None
+    assert len(captured_system_messages) == 1
+    assert "profil_initial=null" in captured_system_messages[0]
+    assert "VMA ou le record recent" in captured_system_messages[0]
 
 
 def test_chat_does_not_replace_existing_plan_with_initial_creation_request() -> None:
