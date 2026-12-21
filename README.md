@@ -16,7 +16,7 @@ L'endpoint de vérification de santé est `/health`.
    | --- | --- |
    | `DATABASE_PATH` | `/data/running_coach.db` |
    | `LLM_PROVIDER` | `google_genai` |
-   | `LLM_MODEL` | `gemini-2.5-flash-lite` |
+   | `LLM_MODEL` | `gemini-3.5-flash-lite` |
    | `GEMINI_API_KEY` | Ta clé Gemini, enregistrée comme variable secrète |
 
    Railway injecte `PORT`; ne le définis pas manuellement. Le chemin de la base
