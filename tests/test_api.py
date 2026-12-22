@@ -146,6 +146,82 @@ def test_health_reports_ready_storage(client: TestClient) -> None:
     assert response.json() == {"status": "ok", "storage": "ok"}
 
 
+@pytest.mark.parametrize("password", [None, ""])
+def test_basic_auth_disabled_without_password(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, password: str | None
+) -> None:
+    if password is None:
+        monkeypatch.delenv("APP_PASSWORD", raising=False)
+    else:
+        monkeypatch.setenv("APP_PASSWORD", password)
+    storage = SQLiteStorage(tmp_path / "auth-disabled.db")
+    with TestClient(create_app(storage=storage)) as client:
+        assert client.get("/").status_code == 200
+        assert client.get("/docs").status_code == 200
+        assert client.get("/chat/history").status_code == 200
+    storage.close()
+
+
+def test_basic_auth_protects_ui_docs_static_and_api(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("APP_USER", "coureur")
+    monkeypatch.setenv("APP_PASSWORD", "test-password")
+    storage = SQLiteStorage(tmp_path / "auth.db")
+    with TestClient(create_app(storage=storage)) as client:
+        for path in ("/", "/docs", "/openapi.json", "/static/app.js", "/chat/history"):
+            response = client.get(path)
+            assert response.status_code == 401
+            assert response.headers["www-authenticate"] == 'Basic realm="Running Coach"'
+            assert client.get(path, auth=("coureur", "test-password")).status_code == 200
+        assert client.post("/chat", json={"message": "Bonjour"}).status_code == 401
+        assert client.get("/health").status_code == 200
+    storage.close()
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Authorization": "Basic not-base64!"},
+        {"Authorization": "Basic /w=="},
+        {"Authorization": "Bearer YWRtaW46dGVzdA=="},
+        {"Authorization": "Basic YWRtaW4="},
+    ],
+)
+def test_basic_auth_rejects_malformed_credentials(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, headers: dict[str, str]
+) -> None:
+    monkeypatch.setenv("APP_PASSWORD", "test-password")
+    storage = SQLiteStorage(tmp_path / "auth-malformed.db")
+    with TestClient(create_app(storage=storage)) as client:
+        assert client.get("/", headers=headers).status_code == 401
+    storage.close()
+
+
+def test_basic_auth_default_user_and_invalid_credentials(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("APP_USER", raising=False)
+    monkeypatch.setenv("APP_PASSWORD", "test-password")
+    storage = SQLiteStorage(tmp_path / "auth-default.db")
+    with TestClient(create_app(storage=storage)) as client:
+        assert client.get("/", auth=("admin", "test-password")).status_code == 200
+        assert client.get("/", auth=("admin", "wrong")).status_code == 401
+        assert client.get("/", auth=("wrong", "test-password")).status_code == 401
+    storage.close()
+
+
+def test_basic_auth_accepts_utf8_credentials(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("APP_USER", "coureur-é")
+    monkeypatch.setenv("APP_PASSWORD", "test-é")
+    storage = SQLiteStorage(tmp_path / "auth-utf8.db")
+    with TestClient(create_app(storage=storage)) as client:
+        assert client.get("/", auth=("coureur-é", "test-é")).status_code == 200
+    storage.close()
+
+
 def test_root_serves_chat_interface_and_static_assets(client: TestClient) -> None:
     response = client.get("/")
 

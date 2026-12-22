@@ -18,11 +18,17 @@ L'endpoint de vérification de santé est `/health`.
    | `LLM_PROVIDER` | `google_genai` |
    | `LLM_MODEL` | `gemini-3.5-flash-lite` |
    | `GEMINI_API_KEY` | Ta clé Gemini, enregistrée comme variable secrète |
+   | `APP_USER` | Identifiant HTTP Basic facultatif (par défaut `admin`) |
+   | `APP_PASSWORD` | Mot de passe HTTP Basic, enregistré comme variable secrète |
 
    Railway injecte `PORT`; ne le définis pas manuellement. Le chemin de la base
    doit rester sous `/data`, sinon SQLite écrira dans le système de fichiers
    éphémère du conteneur et les données ne survivront pas à un redéploiement.
    L'application crée automatiquement le répertoire parent du fichier SQLite.
+   Définis un mot de passe fort pour protéger l'interface, la documentation et
+   l'API ; sans `APP_PASSWORD`, l'accès est libre. L'endpoint `/health` reste
+   accessible sans authentification. Utilise HTTPS : HTTP Basic transmet les
+   identifiants à chaque requête.
 4. Configure le health check du service sur `/health`, puis déploie. Après le
    démarrage, l'API et sa documentation sont accessibles sur le domaine Railway
    du service, à `/docs`.
