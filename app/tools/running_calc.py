@@ -248,6 +248,14 @@ def calculer_volume_cible(
     )
 
 
+def bornes_volume_cible(volume_cible_km: float) -> tuple[float, float]:
+    """Return the inclusive ±15% weekly-volume range accepted at plan creation."""
+    if not isfinite(volume_cible_km) or volume_cible_km <= 0:
+        raise ValueError("Le volume cible doit etre positif et fini.")
+    # Rounding keeps exact bounds inclusive despite binary float error.
+    return round(volume_cible_km * 0.85, 2), round(volume_cible_km * 1.15, 2)
+
+
 def repartir_volume(
     volume_km: float,
     types_seances: Sequence[TypeSeance],

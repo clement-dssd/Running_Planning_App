@@ -11,8 +11,11 @@ inchangé et donne lieu à un avertissement plutôt qu'à une hausse brutale.
 Les séances sont constituées de blocs ; leurs distances et durées sont
 calculées en Python. Les récupérations sont comptées **entre** les répétitions :
 le trot ajoute de la distance à l'allure EF, tandis que la marche et l'arrêt
-ajoutent uniquement de la durée. Les semaines standard progressent de 10 %
-au maximum ; des semaines d'assimilation et d'affûtage réduisent la charge.
+ajoutent uniquement de la durée. Les cibles hebdomadaires standard progressent de
+10 % au maximum ; des semaines d'assimilation et d'affûtage réduisent la charge.
+À la création, le volume d'une semaine est accepté à ±15 % de sa cible (un seul
+nouvel essai) : deux semaines consécutives peuvent donc s'écarter de plus de 10 %.
+Les retours et le chat ne peuvent pas ajouter de volume au-delà de ce plafond.
 Les repères indicatifs de volume par VMA ou objectif ne remplacent pas le
 volume actuel et ne constituent pas une recommandation personnalisée.
 Le temps objectif est facultatif (`temps_objectif_s`, en secondes) ; seuls les

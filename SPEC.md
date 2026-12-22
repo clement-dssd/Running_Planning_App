@@ -24,7 +24,7 @@ Construire un agent IA capable de **créer, suivre et adapter** un plan d'entra�
 - À partir d'un retour de séance ou d'une contrainte ponctuelle (ex. séance manquée, fatigue élevée, douleur légère), l'agent adapte **de manière ciblée** le reste de la semaine en cours ou la semaine suivante.
 - L'adaptation respecte obligatoirement les règles métier :
   - Pas deux séances intenses (fractionné/seuil/allure spé) deux jours consécutifs.
-  - Augmentation du volume hebdomadaire plafonnée à +10 % par rapport à la semaine précédente (sauf semaine de reprise/affûtage/assimilation).
+  - Augmentation du volume hebdomadaire plafonnée à +10 % par rapport à la semaine précédente (sauf semaine de reprise/affûtage/assimilation). Exception à la création du plan : le plafond s'applique aux cibles, et le volume généré est accepté à ±15 % de sa cible.
   - Réduction de charge et message de prudence si RPE >= 9 répété ou mention de douleur.
 
 ## Hors périmètre V1

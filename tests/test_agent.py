@@ -226,7 +226,7 @@ def test_agent_ignore_distance_approximation_llm_et_refuse_depassement() -> None
         return brouillon
 
     state = AgentState(profil=_profil(), date_debut=date(2026, 1, 5), volume_base_hebdomadaire_km=18)
-    # La seconde semaine reçoit une cible différente ; une proposition inchangée est refusée.
+    # En affûtage la cible chute ; une proposition inchangée sort de la marge.
     with pytest.raises(ValueError, match="volume cible"):
         creer_agent(caller).invoke(state.model_dump())
     one_week = state.model_copy(update={"profil": _profil().model_copy(update={"nombre_semaines": 1})})
@@ -235,20 +235,50 @@ def test_agent_ignore_distance_approximation_llm_et_refuse_depassement() -> None
     assert result.semaine_courante.seances[0].distance_km == 6
 
 
-def test_agent_demande_correction_si_volume_hors_cible() -> None:
+def _generer_une_semaine(volumes: list[float]) -> tuple[AgentState, list[str]]:
+    """Generate one week targeting 18 km from successive LLM proposals."""
     prompts: list[str] = []
 
     def caller(schema: type[BaseModel], prompt: str) -> BaseModel:
         prompts.append(prompt)
-        return _brouillon(20 if len(prompts) == 1 else 18)
+        return _brouillon(volumes[len(prompts) - 1])
 
     profil = _profil().model_copy(update={"nombre_semaines": 1})
     state = AgentState(profil=profil, date_debut=date(2026, 1, 5), volume_base_hebdomadaire_km=18)
     result = AgentState.model_validate(creer_agent(caller).invoke(state.model_dump()))
+    return result, prompts
+
+
+@pytest.mark.parametrize("volume", [16.2, 19.8])
+def test_agent_accepte_dix_pourcent_d_ecart_sans_retry(
+    volume: float, caplog: pytest.LogCaptureFixture
+) -> None:
+    result, prompts = _generer_une_semaine([volume])
+    assert len(prompts) == 1
+    assert result.semaine_courante is not None
+    assert sum(s.distance_km for s in result.semaine_courante.seances) == pytest.approx(volume)
+    assert not caplog.records
+
+
+@pytest.mark.parametrize("volume", [14.4, 21.6])
+def test_agent_corrige_vingt_pourcent_d_ecart_au_retry(
+    volume: float, caplog: pytest.LogCaptureFixture
+) -> None:
+    result, prompts = _generer_une_semaine([volume, 18])
     assert len(prompts) == 2
-    assert "20 km au total, au lieu de 18 km" in prompts[1]
+    assert f"{volume:g} km au total, au lieu de 18 km" in prompts[1]
+    assert "±15 %, soit de 15.3 à 20.7 km" in prompts[1]
     assert result.semaine_courante is not None
     assert sum(s.distance_km for s in result.semaine_courante.seances) == 18
+    assert [r.levelname for r in caplog.records] == ["WARNING"]
+
+
+def test_agent_rejette_apres_deux_tentatives_hors_marge(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with pytest.raises(ValueError, match="volume cible"):
+        _generer_une_semaine([21.6, 21.6])
+    assert [r.levelname for r in caplog.records] == ["WARNING", "ERROR"]
 
 
 def test_agent_adapte_seance_sautee_et_douleur_avec_garde_fou() -> None:
@@ -327,7 +357,7 @@ def test_agent_reduit_davantage_apres_deux_rpe_eleves() -> None:
     )
 
 
-def test_agent_n_accepte_un_saut_de_charge_qu_avec_validation_explicite() -> None:
+def test_agent_accepte_un_retour_sur_une_semaine_deja_au_dessus_de_dix_pourcent() -> None:
     initial = _creer_plan()
     assert initial.plan is not None
     semaine = initial.plan.semaines[1].model_copy(deep=True)
@@ -343,10 +373,6 @@ def test_agent_n_accepte_un_saut_de_charge_qu_avec_validation_explicite() -> Non
         rpe=5,
     )
 
-    with pytest.raises(ValueError, match="validation explicite"):
-        creer_agent(_caller).invoke(initial.model_dump())
-
-    initial.validation_explicite_charge = True
     result = AgentState.model_validate(creer_agent(_caller).invoke(initial.model_dump()))
 
     assert result.reponse is not None

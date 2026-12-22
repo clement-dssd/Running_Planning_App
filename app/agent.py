@@ -46,6 +46,7 @@ from app.models import (
 )
 from app.tools.running_calc import (
     adapter_semaine,
+    bornes_volume_cible,
     calculer_allures,
     calculer_allures_depuis_record,
     calculer_totaux_seance,
@@ -300,7 +301,7 @@ def _construire_plan(
             "et des blocs structurés pour chaque séance. Respecte les jours disponibles, "
             "le nombre de séances et l'absence de séances intenses consécutives. "
             "Le volume cible total de la semaine est "
-            f"{cible.volume_km:g} km : vise au moins 99 % et ne dépasse pas ce volume. "
+            f"{cible.volume_km:g} km : vise ce volume, avec une marge maximale de ±15 %. "
             "Utilise uniquement une distance en mètres ou une durée en minutes par bloc, "
             "et indique les répétitions et la récupération entre répétitions. "
             "Les jours sont lundi, mardi, mercredi, jeudi, vendredi, samedi ou dimanche. "
@@ -319,7 +320,8 @@ def _construire_plan(
             f"Message: {message_utilisateur}"
         )
         seances: list[Seance] = []
-        for tentative in range(3):
+        volume_min, volume_max = bornes_volume_cible(cible.volume_km)
+        for tentative in range(1, 3):
             try:
                 extraction = call_structured(_ExtractionSemaine, prompt)
                 brouillon = _BrouillonSemaine.model_validate(extraction.model_dump())
@@ -341,29 +343,34 @@ def _construire_plan(
                 for seance in pattern
             ]
             volume_reel = calculer_volume_hebdomadaire(seances)
-            if cible.volume_km * 0.99 <= volume_reel <= cible.volume_km:
+            if volume_min <= volume_reel <= volume_max:
                 break
+            if tentative == 2:
+                logger.error(
+                    "Echec final, volume de la semaine %s hors marge apres 2 tentatives : "
+                    "%.2f km pour %.2f km (±15 %%).",
+                    numero, volume_reel, cible.volume_km,
+                )
+                raise ValueError(
+                    "Les blocs proposes ne correspondent pas au volume cible de la "
+                    "semaine (±15 %); le plan ne peut pas etre genere sans nouvelle "
+                    "proposition."
+                )
             logger.warning(
-                "Volume de la semaine %s hors cible : %.2f km pour %.2f km (essai %s/3).",
-                numero, volume_reel, cible.volume_km, tentative + 1,
+                "Volume de la semaine %s hors marge : %.2f km pour %.2f km (±15 %%), "
+                "nouvel essai.",
+                numero, volume_reel, cible.volume_km,
             )
             prompt += (
                 f"\nLe calcul Python de la proposition précédente donne {volume_reel:g} km "
                 f"au total, au lieu de {cible.volume_km:g} km. "
+                f"La marge autorisée est de ±15 %, soit de {volume_min:g} à "
+                f"{volume_max:g} km. "
                 f"Distances calculées par séance : "
                 f"{[(s.date.isoformat(), s.distance_km) for s in seances]}. "
                 f"Proposition précédente : {brouillon.model_dump_json()}. "
-                "Révise les blocs pour atteindre la cible sans la dépasser."
+                "Révise les blocs pour revenir dans la marge."
             )
-        else:
-            raise ValueError(
-                "Les blocs proposes ne correspondent pas au volume cible de la semaine; "
-                "le plan ne peut pas etre genere sans nouvelle proposition."
-            )
-        if not verifier_progression_volume(
-            volume_precedent, volume_reel, type_semaine=cible.type_semaine
-        ).autorisee:
-            raise ValueError("Le volume proposé dépasse la progression autorisée.")
         semaines.append(
             SemaineEntrainement(
                 numero=numero,
@@ -371,7 +378,8 @@ def _construire_plan(
                 seances=seances,
             )
         )
-        volume_precedent = calculer_volume_hebdomadaire(seances)
+        # Progress from the target so that accepted overshoots do not compound.
+        volume_precedent = cible.volume_km
 
     plan = Plan(profil=profil, semaines=semaines)
     verification = verifier_recuperation(
@@ -549,13 +557,19 @@ def creer_agent(
         ]
         if semaines_precedentes:
             precedente = max(semaines_precedentes, key=lambda semaine: semaine.numero)
+            volume_adapte = calculer_volume_hebdomadaire(adaptation.semaine.seances)
             progression = verifier_progression_volume(
                 calculer_volume_hebdomadaire(precedente.seances),
-                calculer_volume_hebdomadaire(adaptation.semaine.seances),
+                volume_adapte,
                 type_semaine=adaptation.semaine.type_semaine,
                 validation_explicite=state.validation_explicite_charge,
             )
-            if not progression.autorisee:
+            # An accepted plan may already exceed 10%; only block added volume
+            # (0.05 km covers the adaptation's one-decimal rounding).
+            ajoute_du_volume = volume_adapte > (
+                calculer_volume_hebdomadaire(semaine_cible.seances) + 0.05
+            )
+            if ajoute_du_volume and not progression.autorisee:
                 raise ValueError(
                     "L'adaptation depasse le plafond de progression hebdomadaire "
                     "et requiert une validation explicite."
@@ -909,7 +923,13 @@ def appliquer_modifications_chat(
                 calculer_volume_hebdomadaire(semaine.seances),
                 type_semaine=semaine.type_semaine,
             )
-            if not progression.autorisee:
+            originale = next(
+                week for week in state.plan.semaines if week.numero == numero
+            )
+            ajoute_du_volume = calculer_volume_hebdomadaire(
+                semaine.seances
+            ) > calculer_volume_hebdomadaire(originale.seances)
+            if ajoute_du_volume and not progression.autorisee:
                 raise ValueError(
                     f"La semaine {numero} depasse le plafond de progression de 10%."
                 )
