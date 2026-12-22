@@ -1,13 +1,18 @@
 """FastAPI application for running-plan creation and session feedback."""
 
+import base64
+import binascii
+import os
+import secrets
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import date
 from pathlib import Path
 from typing import Annotated
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.security.utils import get_authorization_scheme_param
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field
 
@@ -137,6 +142,34 @@ def create_app(
     application.state.storage = storage
     application.state.agent_runner = agent_runner or executer_agent
     application.state.chat_runner = chat_runner or executer_chat
+    app_user = os.getenv("APP_USER", "admin").encode("utf-8")
+    app_password = os.getenv("APP_PASSWORD", "").encode("utf-8")
+
+    @application.middleware("http")
+    async def basic_auth(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        if not app_password or request.url.path == "/health":
+            return await call_next(request)
+
+        scheme, credentials = get_authorization_scheme_param(
+            request.headers.get("Authorization")
+        )
+        try:
+            decoded = base64.b64decode(credentials, validate=True).decode("utf-8")
+        except (binascii.Error, UnicodeDecodeError, ValueError):
+            decoded = ""
+        username, separator, password = decoded.partition(":")
+        valid_user = secrets.compare_digest(username.encode("utf-8"), app_user)
+        valid_password = secrets.compare_digest(password.encode("utf-8"), app_password)
+        if scheme.lower() != "basic" or not separator or not (valid_user and valid_password):
+            return JSONResponse(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                content={"detail": "Authentification requise."},
+                headers={"WWW-Authenticate": 'Basic realm="Running Coach"'},
+            )
+        return await call_next(request)
+
     application.mount(
         "/static",
         StaticFiles(directory=_STATIC_DIRECTORY),
