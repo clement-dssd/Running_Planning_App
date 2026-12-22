@@ -5,6 +5,7 @@ from datetime import date
 import pytest
 
 from app.models import (
+    BlocSeance,
     RecordRecent,
     RetourSeance,
     Seance,
@@ -17,14 +18,51 @@ from app.tools.running_calc import (
     adapter_semaine,
     calculer_allures,
     calculer_allures_depuis_record,
+    calculer_totaux_seance,
     calculer_volume_hebdomadaire,
     calculer_vma_depuis_record,
     detecter_alerte_sante,
+    estimer_volume_hebdo,
     formater_allure_min_km,
     repartir_volume,
     verifier_progression_volume,
     verifier_recuperation,
 )
+
+
+def test_totaux_incluent_recuperations_trot_entre_repetitions() -> None:
+    blocs = [
+        BlocSeance(role="echauffement", duree_min=20),
+        BlocSeance(
+            role="corps", repetitions=10, distance_m=400, allure_cible_s_km=230,
+            recup_duree_s=60, recup_type="trot",
+        ),
+        BlocSeance(role="retour_au_calme", duree_min=10),
+    ]
+    resultat = calculer_totaux_seance(blocs, 360)
+    assert resultat.distance_totale_km == 10.5
+    assert resultat.duree_totale_min == pytest.approx(54.33)
+    assert "10 × 400 m" in resultat.description
+    assert "10.5 km" in resultat.description
+
+
+@pytest.mark.parametrize("recup_type", ["marche", "arret"])
+def test_totaux_recuperation_non_courue(recup_type: str) -> None:
+    bloc = BlocSeance(
+        role="corps", repetitions=2, distance_m=400,
+        allure_cible_s_km=240, recup_duree_s=60, recup_type=recup_type,
+    )
+    resultat = calculer_totaux_seance([bloc], 360)
+    assert resultat.distance_totale_km == 0.8
+    assert resultat.duree_totale_min == pytest.approx(4.2)
+
+
+def test_estimation_distingue_volume_actuel_et_reperes() -> None:
+    estimation = estimer_volume_hebdo(16.5, 42.195, 3.25 * 3600, 55)
+    assert estimation.volume_actuel_km == 55
+    assert estimation.repere_vma_km == (50, 65)
+    assert estimation.repere_objectif_km == (70, 90)
+    assert estimer_volume_hebdo(14, 10, None).repere_vma_km is None
 
 
 def test_calculer_allures_convertit_vma_en_secondes_par_kilometre() -> None:

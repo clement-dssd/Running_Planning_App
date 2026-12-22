@@ -49,8 +49,8 @@ class CreationPlanRequest(Modele):
 
     profil: ProfilCoureur
     date_debut: date = Field(default_factory=date.today)
-    volume_base_hebdomadaire_km: float = Field(
-        default=15,
+    volume_base_hebdomadaire_km: float | None = Field(
+        default=None,
         gt=0,
         allow_inf_nan=False,
     )

@@ -80,6 +80,8 @@ class ProfilCoureur(Modele):
     nombre_semaines: int | None = Field(default=None, ge=1, le=52)
     vma_kmh: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     record_recent: RecordRecent | None = None
+    volume_actuel_km: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    temps_objectif_s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     seances_par_semaine: int = Field(ge=1, le=7)
     jours_preferes: list[JourSemaine] = Field(min_length=1, max_length=7)
 
@@ -110,8 +112,66 @@ class ProfilBrouillon(Modele):
     nombre_semaines: int | None = None
     vma_kmh: float | None = None
     record_recent: RecordRecentBrouillon | None = None
+    volume_actuel_km: float | None = None
+    temps_objectif_s: float | None = None
     seances_par_semaine: int | None = None
     jours_preferes: list[JourSemaine] | None = None
+
+
+class RoleBloc(StrEnum):
+    """Rôle d'un bloc dans la séance."""
+
+    ECHAUFFEMENT = "echauffement"
+    CORPS = "corps"
+    RECUPERATION = "recuperation"
+    RETOUR_AU_CALME = "retour_au_calme"
+
+
+class TypeRecuperation(StrEnum):
+    """Nature d'une récupération."""
+
+    TROT = "trot"
+    MARCHE = "marche"
+    ARRET = "arret"
+
+
+class BlocSeance(Modele):
+    """Un bloc répété, avec récupération entre répétitions uniquement."""
+
+    role: RoleBloc
+    repetitions: int = Field(default=1, ge=1, le=100)
+    distance_m: int | None = Field(default=None, gt=0)
+    duree_min: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    allure_cible_s_km: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    recup_duree_s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    recup_type: TypeRecuperation | None = None
+
+    @model_validator(mode="after")
+    def valider_bloc(self) -> "BlocSeance":
+        if (self.distance_m is None) == (self.duree_min is None):
+            raise ValueError("Un bloc exige une distance ou une duree, mais pas les deux.")
+        if self.recup_duree_s is not None and self.recup_type is None:
+            raise ValueError("La duree et le type de recuperation doivent etre fournis ensemble.")
+        if (self.recup_type is not None and self.recup_duree_s is None
+                and self.role != RoleBloc.RECUPERATION):
+            raise ValueError("Le type de recuperation exige une duree de recuperation.")
+        if self.recup_duree_s is not None and self.repetitions < 2:
+            raise ValueError("Une recuperation entre repetitions exige au moins deux repetitions.")
+        return self
+
+
+class TotauxSeance(Modele):
+    distance_totale_km: float = Field(ge=0, allow_inf_nan=False)
+    duree_totale_min: float = Field(gt=0, allow_inf_nan=False)
+    description: str
+
+
+class EstimationVolume(Modele):
+    """Repères indicatifs distincts du volume actuel réellement déclaré."""
+
+    volume_actuel_km: float | None = None
+    repere_vma_km: tuple[float, float] | None = None
+    repere_objectif_km: tuple[float, float] | None = None
 
 
 class Seance(Modele):
@@ -120,8 +180,9 @@ class Seance(Modele):
     date: date
     type_seance: TypeSeance
     distance_km: float = Field(gt=0, allow_inf_nan=False)
-    duree_minutes: int | None = Field(default=None, gt=0)
+    duree_minutes: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     description: str = Field(min_length=1, max_length=500)
+    blocs: list[BlocSeance] | None = None
 
 
 class SemaineEntrainement(Modele):
@@ -267,6 +328,7 @@ class ModificationSeance(Modele):
     type_seance: TypeSeance | None = None
     distance_km: float | None = None
     description: str | None = None
+    blocs: list[BlocSeance] | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -318,16 +380,16 @@ class ModificationSeance(Modele):
 
 _CHAMPS_REQUIS: dict[ModificationType, tuple[str, ...]] = {
     ModificationType.DEPLACER: ("date_seance", "nouvelle_date"),
-    ModificationType.ALLEGER: ("date_seance", "distance_km"),
-    ModificationType.REMPLACER: ("date_seance", "type_seance", "distance_km", "description"),
+    ModificationType.ALLEGER: ("date_seance", "blocs"),
+    ModificationType.REMPLACER: ("date_seance", "type_seance", "blocs"),
     ModificationType.REPOS: ("date_seance",),
-    ModificationType.AJOUTER: ("nouvelle_date", "type_seance", "distance_km", "description"),
+    ModificationType.AJOUTER: ("nouvelle_date", "type_seance", "blocs"),
 }
 _CHAMPS_SUPERFLUS: dict[str, tuple[str, ...]] = {
-    "deplacer": ("type_seance", "distance_km", "description"),
-    "alleger": ("nouvelle_date", "type_seance", "description"),
+    "deplacer": ("type_seance", "distance_km", "description", "blocs"),
+    "alleger": ("nouvelle_date", "type_seance"),
     "remplacer": ("nouvelle_date",),
-    "repos": ("nouvelle_date", "type_seance", "distance_km", "description"),
+    "repos": ("nouvelle_date", "type_seance", "distance_km", "description", "blocs"),
     "ajouter": ("date_seance",),
 }
 
