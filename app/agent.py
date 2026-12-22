@@ -138,6 +138,32 @@ class _BrouillonSemaine(Modele):
     seances: list[_BrouillonSeance] = Field(min_length=1, max_length=7)
 
 
+class _ExtractionBloc(BaseModel):
+    """Bloc extrait sans contraintes métier."""
+
+    role: str
+    repetitions: int = 1
+    distance_m: int | None = None
+    duree_min: float | None = None
+    recup_duree_s: float | None = None
+    recup_type: str | None = None
+
+
+class _ExtractionSeance(BaseModel):
+    """Séance proposée par le modèle."""
+
+    jour: str
+    type_seance: str
+    description: str
+    blocs: list[_ExtractionBloc]
+
+
+class _ExtractionSemaine(BaseModel):
+    """Proposition hebdomadaire pour la sortie structurée."""
+
+    seances: list[_ExtractionSeance]
+
+
 class _AgentInput(TypedDict):
     profil: ProfilCoureur | None
     plan: Plan | None
@@ -277,6 +303,13 @@ def _construire_plan(
             f"{cible.volume_km:g} km : vise au moins 99 % et ne dépasse pas ce volume. "
             "Utilise uniquement une distance en mètres ou une durée en minutes par bloc, "
             "et indique les répétitions et la récupération entre répétitions. "
+            "Les jours sont lundi, mardi, mercredi, jeudi, vendredi, samedi ou dimanche. "
+            "Les types de séance sont footing, fractionne, allure_specifique, sortie_longue "
+            "ou recuperation. Les rôles de bloc sont echauffement, corps, recuperation "
+            "ou retour_au_calme ; les types de récupération sont trot, marche ou arret. "
+            "Chaque séance contient 1 à 12 blocs et chaque bloc 1 à 100 répétitions. "
+            "Distances et durées doivent être positives. La récupération entre répétitions "
+            "exige une durée, un type et au moins deux répétitions. "
             "Ne fournis aucune allure cible : Python les attribue selon le type de séance. "
             "Ne propose aucune allure chiffrée dans la description.\n"
             f"Objectif: {profil.objectif.value}\n"
@@ -287,9 +320,14 @@ def _construire_plan(
         )
         seances: list[Seance] = []
         for tentative in range(3):
-            brouillon = _BrouillonSemaine.model_validate(
-                call_structured(_BrouillonSemaine, prompt)
-            )
+            try:
+                extraction = call_structured(_ExtractionSemaine, prompt)
+                brouillon = _BrouillonSemaine.model_validate(extraction.model_dump())
+            except _ERREURS_PLAN_LLM as error:
+                logger.exception("Echec de l'appel LLM ou du parsing du plan.")
+                raise RuntimeError(
+                    "La generation du plan est temporairement indisponible."
+                ) from error
             _valider_brouillon(brouillon, jours_disponibles, nombre_seances)
             pattern = sorted(
                 brouillon.seances,
@@ -901,6 +939,15 @@ try:
     _ERREURS_LLM += (GoogleAPIError,)
 except ImportError:  # pragma: no cover - optional provider dependency
     pass
+
+try:
+    from google.genai.errors import APIError as GoogleGenAIError
+
+    _ERREURS_LLM += (GoogleGenAIError,)
+except ImportError:  # pragma: no cover - optional provider dependency
+    pass
+
+_ERREURS_PLAN_LLM = (*_ERREURS_LLM, ValueError, TypeError, RuntimeError)
 
 
 def _proposer_via_llm(

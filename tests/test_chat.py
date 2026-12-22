@@ -6,12 +6,13 @@ import re
 import pytest
 from langchain_core.messages import BaseMessage
 from fastapi.testclient import TestClient
+from google.genai.errors import ClientError
 from pydantic import BaseModel
 
 from app.agent import (
     AgentState,
     ChatAgentResult,
-    _BrouillonSemaine,
+    _ExtractionSemaine,
     _creer_caller_langchain,
     _risque_sante,
     executer_chat,
@@ -360,7 +361,7 @@ def test_chat_creates_initial_plan_from_empty_database(tmp_path) -> None:
     def caller(schema: type[BaseModel], prompt: str) -> BaseModel:
         if schema is PropositionChat:
             return proposal
-        if schema is _BrouillonSemaine:
+        if schema is _ExtractionSemaine:
             match = re.search(r"semaine est ([\d.]+) km", prompt)
             assert match is not None
             metres = int(float(match.group(1)) * 1000)
@@ -416,6 +417,37 @@ def test_chat_creates_initial_plan_from_empty_database(tmp_path) -> None:
     assert restored_state is not None
     assert restored_state.date_debut == date.today()
     assert [message["role"] for message in history] == ["user", "coach"]
+    storage.close()
+
+
+def test_chat_plan_llm_failure_returns_502_without_persisting(tmp_path, caplog) -> None:
+    storage = SQLiteStorage(tmp_path / "chat-llm-error.db")
+    profile = _plan().profil.model_copy(update={"volume_actuel_km": 15})
+    proposal = PropositionChat(
+        intention=ChatIntent.CREATION_PLAN,
+        reponse="Je prépare ton plan.",
+        profil_initial=ProfilBrouillon.model_validate(profile.model_dump()),
+    )
+
+    def caller(schema: type[BaseModel], prompt: str) -> BaseModel:
+        if schema is PropositionChat:
+            return proposal
+        raise ClientError(400, {"error": {"message": "schema too complex"}})
+
+    def runner(
+        agent_state: AgentState, request: ChatRequest, history: list[ChatMessage],
+    ) -> ChatAgentResult:
+        return executer_chat(agent_state, request, history, structured_caller=caller)
+
+    with TestClient(create_app(storage=storage, chat_runner=runner)) as client:
+        response = client.post("/chat", json={"message": "Crée mon plan."})
+        history = client.get("/chat/history").json()["messages"]
+
+    assert response.status_code == 502
+    assert storage.get_plan() is None
+    assert history == []
+    assert any("Echec de l'appel LLM ou du parsing du plan" in r.message and r.exc_info
+               for r in caplog.records)
     storage.close()
 
 

@@ -4,6 +4,7 @@ from datetime import date
 import re
 
 import pytest
+from langchain_core.messages import BaseMessage
 from pydantic import BaseModel
 
 from app.agent import (
@@ -11,6 +12,8 @@ from app.agent import (
     AgentState,
     _BrouillonSeance,
     _BrouillonSemaine,
+    _ExtractionSemaine,
+    _creer_caller_langchain,
     creer_agent,
 )
 from app.models import (
@@ -72,7 +75,7 @@ def _brouillon(volume: float = 18) -> _BrouillonSemaine:
 
 def _caller(schema: type[BaseModel], prompt: str) -> BaseModel:
     assert "description concrete et actionnable" in prompt
-    if schema is _BrouillonSemaine:
+    if schema is _ExtractionSemaine:
         match = re.search(r"semaine est ([\d.]+) km", prompt)
         assert match is not None
         if "Seances par semaine: 1" in prompt:
@@ -109,6 +112,52 @@ def test_agent_genere_plan_et_calcule_distances_et_allures() -> None:
     assert all("s/km" not in session.description for session in result.semaine_courante.seances)
     assert all(session.blocs for session in result.semaine_courante.seances)
     assert result.plan.semaines[3].type_semaine == TypeSemaine.AFFUTAGE
+
+
+def test_generation_schema_leger_et_calculs_python(monkeypatch: pytest.MonkeyPatch) -> None:
+    schemas: list[dict[str, object]] = []
+
+    class FakeStructuredModel:
+        def invoke(self, messages: list[BaseMessage]) -> dict[str, object]:
+            return {"seances": [{
+                "jour": "lundi", "type_seance": "footing", "description": "Footing",
+                "blocs": [{
+                    "role": "corps", "repetitions": 3, "distance_m": 2000,
+                    "recup_duree_s": 60, "recup_type": "arret",
+                }],
+            }]}
+
+    class FakeModel:
+        def with_structured_output(self, schema: type[BaseModel]) -> FakeStructuredModel:
+            assert schema is _ExtractionSemaine
+            schemas.append(schema.model_json_schema())
+            return FakeStructuredModel()
+
+    monkeypatch.setattr("langchain.chat_models.init_chat_model", lambda *a, **kw: FakeModel())
+    profil = ProfilCoureur(
+        objectif="marathon", nombre_semaines=1, vma_kmh=16.5,
+        temps_objectif_s=11700, seances_par_semaine=1,
+        jours_preferes=["lundi"], volume_actuel_km=6,
+    )
+    state = AgentState(profil=profil, date_debut=date(2026, 1, 5))
+    result = AgentState.model_validate(
+        creer_agent(_creer_caller_langchain()).invoke(state.model_dump())
+    )
+
+    schema_json = str(schemas[0])
+    for constraint in ("minimum", "maximum", "minLength", "maxLength", "pattern", "enum"):
+        assert constraint not in schema_json
+    assert "allure_cible_s_km" not in schema_json
+    assert result.semaine_courante is not None
+    assert result.reponse is not None and result.reponse.zones_allure is not None
+    seance = result.semaine_courante.seances[0]
+    allure = result.reponse.zones_allure.endurance_fondamentale.allure_max_sec_km
+    assert seance.distance_km == 6
+    assert seance.duree_minutes == pytest.approx(round((6 * allure + 120) / 60, 2))
+    assert seance.blocs is not None and seance.blocs[0].allure_cible_s_km == allure
+    assert "total 6 km" in seance.description
+    assert "50–65 km/semaine" in result.reponse.message
+    assert "70–90 km/semaine" in result.reponse.message
 
 
 def test_agent_calcule_les_allures_depuis_un_record() -> None:

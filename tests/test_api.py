@@ -6,8 +6,10 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from google.genai.errors import ClientError
+from pydantic import BaseModel
 
-from app.agent import ActionAgent, AgentState, ReponseAgent
+from app.agent import ActionAgent, AgentState, ReponseAgent, executer_agent
 from app.main import create_app
 from app.models import (
     DistanceObjectif,
@@ -345,4 +347,39 @@ def test_agent_runtime_error_returns_bad_gateway(tmp_path: Path) -> None:
 
     assert response.status_code == 502
     assert "temporairement indisponible" in response.json()["detail"]
+    storage.close()
+
+
+@pytest.mark.parametrize("invalid_output", [False, True])
+def test_plan_llm_failure_is_logged_and_returns_502(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, invalid_output: bool,
+) -> None:
+    storage = SQLiteStorage(tmp_path / "llm-error.db")
+
+    def caller(schema: type[BaseModel], prompt: str) -> BaseModel:
+        if not invalid_output:
+            raise ClientError(400, {"error": {"message": "schema too complex"}})
+        return schema.model_validate({
+            "seances": [{
+                "jour": "lundi", "type_seance": "footing", "description": "Footing",
+                "blocs": [{"role": "corps", "distance_m": -1}],
+            }],
+        })
+
+    def runner(state: AgentState) -> AgentState:
+        return executer_agent(state, structured_caller=caller)
+
+    with TestClient(create_app(storage=storage, agent_runner=runner)) as client:
+        response = client.post(
+            "/plans",
+            json={
+                "profil": _profile().model_dump(mode="json"),
+                "date_debut": "2026-01-05",
+                "volume_base_hebdomadaire_km": 18,
+            },
+        )
+    assert response.status_code == 502
+    assert storage.get_plan() is None
+    assert any("Echec de l'appel LLM ou du parsing du plan" in r.message and r.exc_info
+               for r in caplog.records)
     storage.close()
