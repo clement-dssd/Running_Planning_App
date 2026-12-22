@@ -1,5 +1,23 @@
 # Running_Planning_App
 
+## Planification des séances
+
+La création d'un plan nécessite le volume de course actuel en kilomètres par
+semaine. Le chat le demande s'il manque ; l'API accepte également le champ
+`volume_base_hebdomadaire_km` comme volume déclaré. Le volume du profil est
+prioritaire s'il est renseigné. Un volume inférieur à 6 km par séance reste
+inchangé et donne lieu à un avertissement plutôt qu'à une hausse brutale.
+
+Les séances sont constituées de blocs ; leurs distances et durées sont
+calculées en Python. Les récupérations sont comptées **entre** les répétitions :
+le trot ajoute de la distance à l'allure EF, tandis que la marche et l'arrêt
+ajoutent uniquement de la durée. Les semaines standard progressent de 10 %
+au maximum ; des semaines d'assimilation et d'affûtage réduisent la charge.
+Les repères indicatifs de volume par VMA ou objectif ne remplacent pas le
+volume actuel et ne constituent pas une recommandation personnalisée.
+Le temps objectif est facultatif (`temps_objectif_s`, en secondes) ; seuls les
+repères explicitement définis sont affichés, les autres restent indéterminés.
+
 ## Déploiement sur Railway
 
 L'application est déployée depuis le `Dockerfile` à la racine. Elle écoute sur le

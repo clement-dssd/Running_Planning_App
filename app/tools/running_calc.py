@@ -7,6 +7,8 @@ import unicodedata
 
 from app.models import (
     AlerteSante,
+    BlocSeance,
+    EstimationVolume,
     EvaluationRetour,
     PlanificationVolume,
     PlageAllure,
@@ -14,11 +16,14 @@ from app.models import (
     RepartitionVolume,
     ResultatAdaptation,
     RetourSeance,
+    RoleBloc,
     Seance,
     SemaineEntrainement,
     StatutSeance,
     TypeSeance,
+    TypeRecuperation,
     TypeSemaine,
+    TotauxSeance,
     VerificationProgression,
     VerificationRecuperation,
     ZonesAllure,
@@ -66,6 +71,90 @@ def formater_allure_min_km(allure_sec_km: int) -> str:
         raise ValueError("L'allure doit etre positive ou nulle.")
     minutes, secondes = divmod(allure_sec_km, 60)
     return f"{minutes}:{secondes:02d}/km"
+
+
+def calculer_totaux_seance(
+    blocs: Sequence[BlocSeance], allure_ef_s_km: float
+) -> TotauxSeance:
+    """Calculer les totaux ; les récupérations ont lieu entre répétitions."""
+    if not blocs or not isfinite(allure_ef_s_km) or allure_ef_s_km <= 0:
+        raise ValueError("Des blocs et une allure EF positive et finie sont requis.")
+    distance_km = 0.0
+    duree_s = 0.0
+    descriptions: list[str] = []
+    for bloc in blocs:
+        allure = bloc.allure_cible_s_km or allure_ef_s_km
+        immobile = (
+            bloc.role == RoleBloc.RECUPERATION
+            and bloc.recup_type in {TypeRecuperation.MARCHE, TypeRecuperation.ARRET}
+        )
+        if immobile and bloc.distance_m is not None:
+            raise ValueError("Une récupération marche/arrêt doit être exprimée en durée.")
+        distance = (
+            0.0 if immobile else
+            bloc.distance_m / 1000 if bloc.distance_m is not None else
+            bloc.duree_min * 60 / allure
+        )
+        duree = (
+            bloc.duree_min * 60 if bloc.duree_min is not None else
+            distance * allure
+        )
+        distance_km += bloc.repetitions * distance
+        duree_s += bloc.repetitions * duree
+        quantite = (
+            f"{bloc.distance_m} m" if bloc.distance_m is not None
+            else f"{bloc.duree_min:g} min"
+        )
+        repetition = f"{bloc.repetitions} × " if bloc.repetitions > 1 else ""
+        label = bloc.role.value.replace("_", " ")
+        indication = (
+            f"{label} {repetition}{quantite}"
+            + (f" ({bloc.recup_type.value})" if immobile else
+               f" à {formater_allure_min_km(round(allure))}")
+        )
+        if bloc.recup_duree_s is not None and bloc.recup_type is not None:
+            nombre = bloc.repetitions - 1
+            duree_s += nombre * bloc.recup_duree_s
+            if bloc.recup_type == TypeRecuperation.TROT:
+                distance_km += nombre * bloc.recup_duree_s / allure_ef_s_km
+            indication += f" (récupération {bloc.recup_duree_s:g} s {bloc.recup_type.value} entre répétitions)"
+        descriptions.append(indication)
+    if distance_km <= 0:
+        raise ValueError("Une séance doit comporter une distance de course positive.")
+    total_distance = round(distance_km, 2)
+    total_duree = round(duree_s / 60, 2)
+    description = " + ".join(descriptions)
+    description += f" — total {total_distance:g} km, {total_duree:g} min."
+    return TotauxSeance(
+        distance_totale_km=total_distance,
+        duree_totale_min=total_duree,
+        description=description,
+    )
+
+
+def estimer_volume_hebdo(
+    vma: float,
+    distance_objectif_km: float,
+    temps_objectif_s: float | None,
+    volume_actuel_km: float | None = None,
+) -> EstimationVolume:
+    """Retourner les exemples indicatifs connus, jamais un volume de départ déduit."""
+    valeurs = [vma, distance_objectif_km]
+    valeurs += [v for v in (temps_objectif_s, volume_actuel_km) if v is not None]
+    if not all(isfinite(v) and v > 0 for v in valeurs):
+        raise ValueError("Les données d'estimation doivent être positives et finies.")
+    repere_vma = (50.0, 65.0) if isclose(vma, 16.5, abs_tol=0.01) else None
+    repere_objectif = None
+    if isclose(distance_objectif_km, 42.195, abs_tol=0.01) and temps_objectif_s:
+        if temps_objectif_s < 3 * 3600:
+            repere_objectif = (90.0, 110.0)
+        elif temps_objectif_s <= 3.5 * 3600:
+            repere_objectif = (70.0, 90.0)
+    return EstimationVolume(
+        volume_actuel_km=volume_actuel_km,
+        repere_vma_km=repere_vma,
+        repere_objectif_km=repere_objectif,
+    )
 
 
 def _plage_depuis_vma(vma_kmh: float, fraction_min: float, fraction_max: float) -> PlageAllure:
@@ -314,6 +403,9 @@ def adapter_semaine(
                 else cible.distance_km * 0.5,
                 1,
             )
+            cible.blocs = None
+            cible.duree_minutes = retour.duree_reelle_minutes
+            cible.description = f"Séance raccourcie : {cible.distance_km:g} km réalisés."
 
     updated: list[Seance] = []
     for session in sessions:
@@ -324,12 +416,16 @@ def adapter_semaine(
             session.distance_km = round(session.distance_km * 0.5, 1)
             session.type_seance = TypeSeance.RECUPERATION
             session.description = "Recuperation adaptee; arreter si la douleur persiste."
+            session.blocs = None
+            session.duree_minutes = None
         elif evaluation.fatigue_detectee:
             facteur = 0.7 if evaluation.fatigue_repetee else 0.8
             session.distance_km = round(session.distance_km * facteur, 1)
             if session.type_seance in _SEANCES_INTENSES:
                 session.type_seance = TypeSeance.RECUPERATION
             session.description = "Seance allegee en raison de la fatigue."
+            session.blocs = None
+            session.duree_minutes = None
         updated.append(session)
 
     result_week = semaine.model_copy(update={"seances": updated}, deep=True)

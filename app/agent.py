@@ -4,7 +4,6 @@ import json
 import logging
 import math
 import os
-import re
 from collections.abc import Callable
 from datetime import date, timedelta
 from enum import StrEnum
@@ -20,12 +19,14 @@ from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from app.models import (
     AlerteSante,
+    BlocSeance,
     ChatHistoryResponse,
     ChatIntent,
     ChatMessage,
     ChatRequest,
     ChatResponse,
     ChatRole,
+    DistanceObjectif,
     ModificationSeance,
     ModificationType,
     JourSemaine,
@@ -35,9 +36,11 @@ from app.models import (
     ProfilBrouillon,
     ProfilCoureur,
     RetourSeance,
+    RoleBloc,
     Seance,
     SemaineEntrainement,
     StatutSeance,
+    TypeRecuperation,
     TypeSeance,
     ZonesAllure,
 )
@@ -45,12 +48,13 @@ from app.tools.running_calc import (
     adapter_semaine,
     calculer_allures,
     calculer_allures_depuis_record,
+    calculer_totaux_seance,
+    calculer_vma_depuis_record,
     calculer_volume_cible,
     calculer_volume_hebdomadaire,
     detecter_alerte_sante,
     evaluer_retour,
-    formater_allure_min_km,
-    repartir_volume,
+    estimer_volume_hebdo,
     verifier_progression_volume,
     verifier_recuperation,
 )
@@ -103,11 +107,11 @@ class AgentState(Modele):
         default=False,
         description="Validation explicite d'une progression de volume superieure a 10%.",
     )
-    volume_base_hebdomadaire_km: float = Field(
-        default=15,
+    volume_base_hebdomadaire_km: float | None = Field(
+        default=None,
         gt=0,
         allow_inf_nan=False,
-        description="Volume de depart prudent en km/semaine, ajustable par l'appelant.",
+        description="Volume hebdomadaire actuel déclaré, si absent du profil.",
     )
 
     @model_validator(mode="after")
@@ -124,6 +128,8 @@ class _BrouillonSeance(Modele):
     jour: JourSemaine
     type_seance: TypeSeance
     description: str = Field(min_length=1, max_length=350)
+    blocs: list[BlocSeance] = Field(min_length=1, max_length=12)
+    distance_km: float | None = None
 
 
 class _BrouillonSemaine(Modele):
@@ -141,7 +147,7 @@ class _AgentInput(TypedDict):
     message_utilisateur: str
     reponse: ReponseAgent | None
     date_debut: date
-    volume_base_hebdomadaire_km: float
+    volume_base_hebdomadaire_km: float | None
     validation_explicite_charge: bool
 
 
@@ -220,14 +226,15 @@ def _date_seance(debut_semaine: date, jour: JourSemaine) -> date:
 
 def _valider_brouillon(
     brouillon: _BrouillonSemaine,
-    profil: ProfilCoureur,
+    jours_disponibles: list[JourSemaine],
+    nombre_seances: int,
 ) -> None:
     jours = [seance.jour for seance in brouillon.seances]
-    if len(jours) != profil.seances_par_semaine:
+    if len(jours) != nombre_seances:
         raise ValueError("Le LLM doit proposer le nombre de seances demande.")
     if len(set(jours)) != len(jours):
         raise ValueError("Le LLM a propose plusieurs seances le meme jour.")
-    if not set(jours).issubset(profil.jours_preferes):
+    if not set(jours).issubset(jours_disponibles):
         raise ValueError("Le LLM a propose un jour non disponible.")
     if any(
         "/km" in seance.description.lower()
@@ -240,60 +247,85 @@ def _construire_plan(
     profil: ProfilCoureur,
     debut: date,
     volume_base_km: float,
-    brouillon: _BrouillonSemaine,
+    call_structured: StructuredCaller,
     zones: ZonesAllure,
+    message_utilisateur: str,
 ) -> Plan:
-    _valider_brouillon(brouillon, profil)
     nombre_semaines = _nombre_semaines(profil, debut)
     semaines: list[SemaineEntrainement] = []
     volume_precedent = volume_base_km
 
     for numero in range(1, nombre_semaines + 1):
         debut_semaine = debut + timedelta(days=(numero - 1) * 7)
-        pattern = sorted(
-            brouillon.seances,
-            key=lambda seance: _JOURS_PYTHON[seance.jour],
-        )
-        seances_actives = [
-            seance
-            for seance in pattern
-            if _date_seance(debut_semaine, seance.jour) >= debut
-            and (
-                profil.date_objectif is None
-                or _date_seance(debut_semaine, seance.jour) < profil.date_objectif
-            )
+        jours_disponibles = [
+            jour for jour in profil.jours_preferes
+            if profil.date_objectif is None
+            or _date_seance(debut_semaine, jour) < profil.date_objectif
         ]
-        if not seances_actives:
+        nombre_seances = min(profil.seances_par_semaine, len(jours_disponibles))
+        if not nombre_seances:
             raise ValueError("Aucune seance disponible avant la date objectif.")
         cible = calculer_volume_cible(
-            volume_base_km,
-            volume_precedent,
-            numero,
-            nombre_semaines,
-            fraction_semaine=len(seances_actives) / len(pattern),
+            volume_base_km, volume_precedent, numero, nombre_semaines,
+            fraction_semaine=nombre_seances / profil.seances_par_semaine,
         )
-        repartition = repartir_volume(
-            cible.volume_km,
-            [seance.type_seance for seance in seances_actives],
+        prompt = (
+            "Propose une semaine de course à pied avec une description concrete et actionnable "
+            "et des blocs structurés pour chaque séance. Respecte les jours disponibles, "
+            "le nombre de séances et l'absence de séances intenses consécutives. "
+            "Le volume cible total de la semaine est "
+            f"{cible.volume_km:g} km : vise au moins 99 % et ne dépasse pas ce volume. "
+            "Utilise uniquement une distance en mètres ou une durée en minutes par bloc, "
+            "et indique les répétitions et la récupération entre répétitions. "
+            "Ne fournis aucune allure cible : Python les attribue selon le type de séance. "
+            "Ne propose aucune allure chiffrée dans la description.\n"
+            f"Objectif: {profil.objectif.value}\n"
+            f"Seances par semaine: {nombre_seances}\n"
+            f"Jours preferes: {', '.join(jour.value for jour in jours_disponibles)}\n"
+            f"Allures calculées par les outils (secondes/km): {zones.model_dump_json()}\n"
+            f"Message: {message_utilisateur}"
         )
-        seances = [
-            Seance(
-                date=_date_seance(debut_semaine, seance.jour),
-                type_seance=seance.type_seance,
-                distance_km=distance,
-                description=_description_avec_allure(
-                    seance.description,
-                    seance.type_seance,
-                    zones,
-                    distance,
-                ),
+        seances: list[Seance] = []
+        for tentative in range(3):
+            brouillon = _BrouillonSemaine.model_validate(
+                call_structured(_BrouillonSemaine, prompt)
             )
-            for seance, distance in zip(
-                seances_actives,
-                repartition.distances_km,
-                strict=True,
+            _valider_brouillon(brouillon, jours_disponibles, nombre_seances)
+            pattern = sorted(
+                brouillon.seances,
+                key=lambda seance: _JOURS_PYTHON[seance.jour],
             )
-        ]
+            seances = [
+                _seance_depuis_blocs(
+                    _date_seance(debut_semaine, seance.jour),
+                    seance.type_seance, seance.blocs, zones,
+                )
+                for seance in pattern
+            ]
+            volume_reel = calculer_volume_hebdomadaire(seances)
+            if cible.volume_km * 0.99 <= volume_reel <= cible.volume_km:
+                break
+            logger.warning(
+                "Volume de la semaine %s hors cible : %.2f km pour %.2f km (essai %s/3).",
+                numero, volume_reel, cible.volume_km, tentative + 1,
+            )
+            prompt += (
+                f"\nLe calcul Python de la proposition précédente donne {volume_reel:g} km "
+                f"au total, au lieu de {cible.volume_km:g} km. "
+                f"Distances calculées par séance : "
+                f"{[(s.date.isoformat(), s.distance_km) for s in seances]}. "
+                f"Proposition précédente : {brouillon.model_dump_json()}. "
+                "Révise les blocs pour atteindre la cible sans la dépasser."
+            )
+        else:
+            raise ValueError(
+                "Les blocs proposes ne correspondent pas au volume cible de la semaine; "
+                "le plan ne peut pas etre genere sans nouvelle proposition."
+            )
+        if not verifier_progression_volume(
+            volume_precedent, volume_reel, type_semaine=cible.type_semaine
+        ).autorisee:
+            raise ValueError("Le volume proposé dépasse la progression autorisée.")
         semaines.append(
             SemaineEntrainement(
                 numero=numero,
@@ -315,43 +347,43 @@ def _construire_plan(
     return plan
 
 
-def _description_avec_allure(
-    description: str,
-    type_seance: TypeSeance,
-    zones: ZonesAllure,
-    distance_km: float,
-) -> str:
-    if re.search(
-        r"(?:\d+(?:[.,]\d+)?\s*s/km|\d{1,2}:\d{2}\s*/km)",
-        description,
-        re.I,
-    ):
-        raise ValueError("Les allures cibles sont ajoutees par les outils Python.")
-    if type_seance == TypeSeance.FRACTIONNE:
-        label = "VMA"
-        plage = zones.vma
-    elif type_seance == TypeSeance.ALLURE_SPECIFIQUE:
-        label = "seuil"
-        plage = zones.seuil
-    else:
-        label = "EF"
-        plage = zones.endurance_fondamentale
-    allure = (
-        f"{formater_allure_min_km(plage.allure_min_sec_km)}–"
-        f"{formater_allure_min_km(plage.allure_max_sec_km)}"
+def _allures_blocs(
+    blocs: list[BlocSeance], type_seance: TypeSeance, zones: ZonesAllure
+) -> list[BlocSeance]:
+    """Attribuer les allures exclusivement à partir des zones calculées."""
+    resultat = []
+    for bloc in blocs:
+        if (
+            bloc.role == RoleBloc.RECUPERATION
+            and bloc.recup_type in {TypeRecuperation.MARCHE, TypeRecuperation.ARRET}
+        ):
+            allure = None
+        elif bloc.role == RoleBloc.CORPS and type_seance == TypeSeance.FRACTIONNE:
+            allure = zones.vma.allure_max_sec_km
+        elif bloc.role == RoleBloc.CORPS and type_seance == TypeSeance.ALLURE_SPECIFIQUE:
+            allure = zones.seuil.allure_max_sec_km
+        else:
+            allure = zones.endurance_fondamentale.allure_max_sec_km
+        resultat.append(bloc.model_copy(update={"allure_cible_s_km": allure}))
+    return resultat
+
+
+def _seance_depuis_blocs(
+    jour: date, type_seance: TypeSeance, blocs: list[BlocSeance], zones: ZonesAllure
+) -> Seance:
+    if not blocs:
+        raise ValueError("Les blocs de la seance sont requis.")
+    blocs_calcules = _allures_blocs(blocs, type_seance, zones)
+    totaux = calculer_totaux_seance(
+        blocs_calcules, zones.endurance_fondamentale.allure_max_sec_km
     )
-    consigne = description.strip().rstrip(".")[:350]
-    if type_seance in {
-        TypeSeance.FOOTING,
-        TypeSeance.SORTIE_LONGUE,
-        TypeSeance.RECUPERATION,
-    }:
-        return (
-            f"{consigne} — {distance_km:g} km à {label} {allure}."
-        )
-    return (
-        f"{consigne} — volume total {distance_km:g} km; "
-        f"allure cible {label} {allure}."
+    return Seance(
+        date=jour,
+        type_seance=type_seance,
+        distance_km=totaux.distance_totale_km,
+        duree_minutes=totaux.duree_totale_min,
+        description=totaux.description,
+        blocs=blocs_calcules,
     )
 
 
@@ -382,44 +414,57 @@ def creer_agent(
             raise ValueError("Un profil coureur complet est necessaire pour creer un plan.")
         _nombre_semaines(state.profil, state.date_debut)
         zones = _calculer_zones_profil(state.profil)
-        prompt = (
-            "Propose un modele hebdomadaire pour ce profil de course a pied. "
-            "Respecte strictement les jours preferes et le nombre de seances. "
-            "Alterne footing, fractionne, allure specifique, sortie longue et "
-            "recuperation selon le niveau et l'objectif. Evite deux seances "
-            "intenses consecutives. Pour chaque seance, donne le jour, le type et "
-            "une description concrete et actionnable. Footing/sortie longue: "
-            "indiquer une duree ou une structure facile; fractionne VMA: "
-            "echauffement, repetitions (nombre x distance ou duree), recuperation "
-            "(duree et nature) et retour au calme; allure specifique/seuil: "
-            "echauffement, blocs (nombre x distance ou duree), recuperation et "
-            "retour au calme. Tu peux preciser les repetitions et recuperations, "
-            "mais n'indique aucune allure cible ni volume total: les outils "
-            "Python calculent les distances et ajoutent les allures en m:ss/km.\n"
-            f"Objectif: {state.profil.objectif.value}\n"
-            f"Seances par semaine: {state.profil.seances_par_semaine}\n"
-            "Jours preferes: "
-            f"{', '.join(jour.value for jour in state.profil.jours_preferes)}\n"
-            f"Message: {state.message_utilisateur}"
-        )
-        brouillon = _BrouillonSemaine.model_validate(
-            call_structured(_BrouillonSemaine, prompt)
-        )
+        volume_base = state.profil.volume_actuel_km or state.volume_base_hebdomadaire_km
+        if volume_base is None:
+            raise ValueError("Le volume hebdomadaire actuel est nécessaire pour créer le plan.")
         plan = _construire_plan(
             state.profil,
             state.date_debut,
-            state.volume_base_hebdomadaire_km,
-            brouillon,
+            volume_base,
+            call_structured,
             zones,
+            state.message_utilisateur,
         )
         semaine = plan.semaines[0]
+        vma = state.profil.vma_kmh
+        if vma is None and state.profil.record_recent is not None:
+            vma = calculer_vma_depuis_record(state.profil.record_recent)
+        if vma is None:
+            raise ValueError("Une VMA ou un record recent est necessaire.")
+        distance_objectif = {
+            DistanceObjectif.CINQ_KM: 5.0,
+            DistanceObjectif.DIX_KM: 10.0,
+            DistanceObjectif.SEMI_MARATHON: 21.0975,
+            DistanceObjectif.MARATHON: 42.195,
+        }[state.profil.objectif]
+        estimation = estimer_volume_hebdo(
+            vma, distance_objectif, state.profil.temps_objectif_s, volume_base
+        )
+        reperes = []
+        if estimation.repere_vma_km:
+            bas, haut = estimation.repere_vma_km
+            reperes.append(f"VMA : {bas:g}–{haut:g} km/semaine")
+        if estimation.repere_objectif_km:
+            bas, haut = estimation.repere_objectif_km
+            reperes.append(f"pic lié à l'objectif : {bas:g}–{haut:g} km/semaine")
         response = ReponseAgent(
             action=ActionAgent.PLAN_GENERE,
             message=(
                 f"Plan de {len(plan.semaines)} semaines genere. "
                 f"Le volume de depart est de "
-                f"{state.volume_base_hebdomadaire_km:g} km/semaine; "
+                f"{volume_base:g} km/semaine; "
                 "allures et volumes sont calcules par les outils metier. "
+                + (
+                    "Ce volume est inférieur à 6 km par séance ; il est conservé "
+                    "pour éviter une hausse brutale. "
+                    if calculer_volume_hebdomadaire(semaine.seances) < len(semaine.seances) * 6
+                    else ""
+                ) +
+                (
+                    f"Repères non personnalisés : {'; '.join(reperes)} ; "
+                    "ils ne constituent pas une prescription ni un volume de départ. "
+                    if reperes else ""
+                ) +
                 "Utilise la date ISO de la seance comme identifiant de retour."
             ),
             plan=plan,
@@ -602,6 +647,8 @@ def _informations_profil_manquantes(
             missing.append("la distance et le temps du record récent")
     if profil is None or profil.seances_par_semaine is None:
         missing.append("le nombre de séances par semaine")
+    if profil is None or profil.volume_actuel_km is None:
+        missing.append("le volume de course actuel en kilomètres par semaine")
     if profil is None or not profil.jours_preferes:
         missing.append("les jours disponibles pour courir")
     return missing
@@ -628,7 +675,10 @@ def _construire_prompt_chat(
         "Decide entre conseil pur, ajustement cible, creation_plan, ou clarification. "
         "Sans plan existant, propose creation_plan avec profil_initial uniquement "
         "si toutes les informations essentielles sont presentes: objectif, date "
-        "ou duree, VMA ou record recent, nombre de seances et jours disponibles. "
+        "ou duree, VMA ou record recent, volume de course actuel en km par semaine, "
+        "nombre de seances et jours disponibles. "
+        "Si l'utilisateur indique un temps objectif, renseigne temps_objectif_s ; "
+        "il reste facultatif. "
         "Sinon, demande une clarification precise sur les informations manquantes "
         "et ne propose aucune modification. Avec un plan existant, ne le remplace "
         "jamais et ne le supprime jamais: propose seulement des changements cibles.\n"
@@ -643,9 +693,10 @@ def _construire_prompt_chat(
         "assimilation. Ne propose aucune allure ou distance devinee; indique une "
         "distance seulement si l'utilisateur la demande ou si elle est deja dans "
         "le plan. Toutes les allures exprimees dans la reponse ou une description "
-        "de seance doivent etre en m:ss/km, jamais en s/km. Une seance remplacee "
-        "ou ajoutee doit inclure son echauffement, ses repetitions/blocs, la "
-        "recuperation et le retour au calme, sans allure cible inventee. Pour toute "
+        "de seance doivent etre en m:ss/km, jamais en s/km. Une seance allegee, "
+        "remplacee ou ajoutee doit inclure des blocs structures avec echauffement, "
+        "repetitions, recuperation et retour au calme selon son type. Ne donne pas "
+        "d'allure cible : Python la calcule et recalcule les totaux des blocs. Pour toute "
         "ambiguite, pose une question et n'inclus aucune modification.\n"
         f"Profil: {state.profil.model_dump_json() if state.profil is not None else 'aucun'}\n"
         f"Debut du plan: {state.date_debut.isoformat()}\n"
@@ -745,25 +796,21 @@ def appliquer_modifications_chat(
                 )
                 modified_sessions.append(cible)
             elif modification.action == ModificationType.ALLEGER:
-                assert modification.distance_km is not None
-                if modification.distance_km >= cible.distance_km:
+                assert modification.blocs is not None
+                nouvelle = _seance_depuis_blocs(cible.date, cible.type_seance, modification.blocs, zones)
+                if nouvelle.distance_km >= cible.distance_km:
                     raise ValueError("Un allegement doit reduire la distance prevue.")
-                cible.distance_km = modification.distance_km
+                semaine_copie.seances[semaine_copie.seances.index(cible)] = nouvelle
+                cible = nouvelle
                 descriptions.append(
                     f"{cible_date.isoformat()} allegee a {cible.distance_km:g} km"
                 )
             elif modification.action == ModificationType.REMPLACER:
                 assert modification.type_seance is not None
-                assert modification.distance_km is not None
-                assert modification.description is not None
-                cible.type_seance = modification.type_seance
-                cible.distance_km = modification.distance_km
-                cible.description = _description_avec_allure(
-                    modification.description,
-                    modification.type_seance,
-                    zones,
-                    modification.distance_km,
-                )
+                assert modification.blocs is not None
+                nouvelle = _seance_depuis_blocs(cible.date, modification.type_seance, modification.blocs, zones)
+                semaine_copie.seances[semaine_copie.seances.index(cible)] = nouvelle
+                cible = nouvelle
                 descriptions.append(f"{cible_date.isoformat()} remplacee")
             elif modification.action == ModificationType.REPOS:
                 semaine_copie.seances.remove(cible)
@@ -774,8 +821,7 @@ def appliquer_modifications_chat(
             assert modification.action == ModificationType.AJOUTER
             assert modification.nouvelle_date is not None
             assert modification.type_seance is not None
-            assert modification.distance_km is not None
-            assert modification.description is not None
+            assert modification.blocs is not None
             if modification.nouvelle_date in nouvelles_dates:
                 raise ValueError("Plusieurs seances sont ajoutees a la meme date.")
             nouvelles_dates.add(modification.nouvelle_date)
@@ -783,16 +829,9 @@ def appliquer_modifications_chat(
             semaine_copie = next(
                 item for item in plan.semaines if item.numero == semaine.numero
             )
-            new_session = Seance(
-                date=modification.nouvelle_date,
-                type_seance=modification.type_seance,
-                distance_km=modification.distance_km,
-                description=_description_avec_allure(
-                    modification.description,
-                    modification.type_seance,
-                    zones,
-                    modification.distance_km,
-                ),
+            new_session = _seance_depuis_blocs(
+                modification.nouvelle_date, modification.type_seance,
+                modification.blocs, zones,
             )
             semaine_copie.seances.append(new_session)
             semaines_modifiees.add(semaine.numero)
@@ -1012,7 +1051,11 @@ def executer_chat(
             if plan is None or current_week is None:
                 raise ValueError("La generation n'a pas produit de plan exploitable.")
             response = ChatResponse(
-                coach_message=proposal.reponse,
+                coach_message=(
+                    f"{proposal.reponse}\n\n{generated_state.reponse.message}"
+                    if generated_state.reponse is not None
+                    else proposal.reponse
+                ),
                 plan_updated=True,
                 changes_summary=(
                     f"Plan initial de {len(plan.semaines)} semaines créé; "

@@ -299,6 +299,19 @@ def test_invalid_profile_body_returns_validation_error(client: TestClient) -> No
     assert response.status_code == 422
 
 
+def test_plan_creation_requires_declared_current_volume(tmp_path: Path) -> None:
+    storage = SQLiteStorage(tmp_path / "volume-required.db")
+    with TestClient(create_app(storage=storage)) as client:
+        response = client.post(
+            "/plans",
+            json={"profil": _profile().model_dump(mode="json")},
+        )
+    assert response.status_code == 422
+    assert "volume hebdomadaire actuel" in response.json()["detail"]
+    assert storage.get_plan() is None
+    storage.close()
+
+
 def test_agent_business_error_returns_unprocessable_entity(
     tmp_path: Path,
 ) -> None:

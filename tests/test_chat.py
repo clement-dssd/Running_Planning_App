@@ -1,6 +1,7 @@
 """Tests for structured running-coach chat and safe plan adjustments."""
 
 from datetime import date
+import re
 
 import pytest
 from langchain_core.messages import BaseMessage
@@ -17,6 +18,7 @@ from app.agent import (
 )
 from app.main import create_app
 from app.models import (
+    BlocSeance,
     ChatHistoryResponse,
     ChatIntent,
     ChatMessage,
@@ -127,6 +129,7 @@ def test_chat_adjusts_multiple_current_and_next_week_sessions_only() -> None:
                 action=ModificationType.ALLEGER,
                 date_seance=date(2026, 1, 22),
                 distance_km=1,
+                blocs=[BlocSeance(role="corps", distance_m=1000)],
             ),
         ],
     )
@@ -201,6 +204,7 @@ def test_chat_rejects_adjustment_that_breaks_weekly_load() -> None:
                 type_seance=TypeSeance.SORTIE_LONGUE,
                 distance_km=10,
                 description="Sortie longue",
+                blocs=[BlocSeance(role="corps", distance_m=10000)],
             )
         ],
     )
@@ -230,6 +234,7 @@ def test_chat_requests_clarification_when_adjustment_breaks_recovery() -> None:
                 type_seance=TypeSeance.FRACTIONNE,
                 distance_km=5,
                 description="Fractionné",
+                blocs=[BlocSeance(role="corps", distance_m=5000)],
             ),
             ModificationSeance(
                 action=ModificationType.DEPLACER,
@@ -265,6 +270,11 @@ def test_chat_replacement_adds_tool_calculated_pace_to_session_description() -> 
                     "Échauffement 15 min + 6 x 400 m "
                     "(récupération 45 s trot) + retour au calme 10 min"
                 ),
+                blocs=[
+                    BlocSeance(role="echauffement", distance_m=500),
+                    BlocSeance(role="corps", repetitions=6, distance_m=400, recup_duree_s=45, recup_type="trot"),
+                    BlocSeance(role="retour_au_calme", distance_m=500),
+                ],
             )
         ],
     )
@@ -278,9 +288,8 @@ def test_chat_replacement_adds_tool_calculated_pace_to_session_description() -> 
     assert result.response.plan_updated
     assert result.agent_state.plan is not None
     description = result.agent_state.plan.semaines[1].seances[0].description
-    assert "6 x 400 m" in description
-    assert "retour au calme 10 min" in description
-    assert "allure cible VMA " in description
+    assert "6 × 400 m" in description
+    assert "retour au calme 500 m" in description
     assert "/km" in description
     assert "s/km" not in description
 
@@ -298,7 +307,8 @@ def test_chat_endpoint_persists_conversation_and_adjusted_plan(
             ModificationSeance(
                 action=ModificationType.ALLEGER,
                 date_seance=date(2026, 1, 12),
-                distance_km=4,
+                distance_km=2,
+                blocs=[BlocSeance(role="corps", distance_m=4000)],
             )
         ],
     )
@@ -337,6 +347,7 @@ def test_chat_creates_initial_plan_from_empty_database(tmp_path) -> None:
         objectif=DistanceObjectif.DIX_KM,
         nombre_semaines=4,
         vma_kmh=14,
+        volume_actuel_km=15,
         seances_par_semaine=2,
         jours_preferes=[JourSemaine.LUNDI, JourSemaine.JEUDI],
     )
@@ -350,6 +361,9 @@ def test_chat_creates_initial_plan_from_empty_database(tmp_path) -> None:
         if schema is PropositionChat:
             return proposal
         if schema is _BrouillonSemaine:
+            match = re.search(r"semaine est ([\d.]+) km", prompt)
+            assert match is not None
+            metres = int(float(match.group(1)) * 1000)
             return schema.model_validate(
                 {
                     "seances": [
@@ -357,11 +371,13 @@ def test_chat_creates_initial_plan_from_empty_database(tmp_path) -> None:
                             "jour": "lundi",
                             "type_seance": "footing",
                             "description": "Footing facile",
+                            "blocs": [{"role": "corps", "distance_m": metres // 2}],
                         },
                         {
                             "jour": "jeudi",
                             "type_seance": "sortie_longue",
                             "description": "Sortie longue progressive",
+                            "blocs": [{"role": "corps", "distance_m": metres - metres // 2}],
                         },
                     ]
                 }
@@ -433,6 +449,28 @@ def test_chat_asks_for_profile_details_before_initial_plan(tmp_path) -> None:
     assert storage.get_profile() is None
     assert len(storage.get_chat_history()) == 2
     storage.close()
+
+
+def test_chat_demande_volume_actuel_avant_creation() -> None:
+    proposal = PropositionChat(
+        intention=ChatIntent.CREATION_PLAN,
+        reponse="Je peux préparer ton plan.",
+        profil_initial=ProfilBrouillon(
+            objectif=DistanceObjectif.DIX_KM,
+            nombre_semaines=4,
+            vma_kmh=14,
+            seances_par_semaine=2,
+            jours_preferes=[JourSemaine.LUNDI, JourSemaine.JEUDI],
+        ),
+    )
+    result = executer_chat(
+        AgentState(), ChatRequest(message="Prépare mon plan."),
+        structured_caller=_caller_for(proposal),
+    )
+    assert not result.response.plan_updated
+    assert result.response.clarification_needed
+    assert "volume de course actuel" in result.response.coach_message
+    assert result.agent_state.plan is None
 
 
 def test_chat_requests_missing_goal_timeframe_without_crashing() -> None:

@@ -31,7 +31,7 @@ class _AgentMetadata(Modele):
     """Non-domain state needed to resume the planning workflow."""
 
     date_debut: date
-    volume_base_hebdomadaire_km: float = Field(gt=0, allow_inf_nan=False)
+    volume_base_hebdomadaire_km: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     validation_explicite_charge: bool = False
 
 
@@ -428,7 +428,7 @@ class SQLiteStorage:
             volume_base_hebdomadaire_km=(
                 metadata.volume_base_hebdomadaire_km
                 if metadata is not None
-                else 15
+                else None
             ),
             validation_explicite_charge=(
                 metadata.validation_explicite_charge
