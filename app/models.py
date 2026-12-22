@@ -1,9 +1,14 @@
 """Validated domain models for running plans and training feedback."""
 
+import logging
+import math
 from datetime import date, datetime, timezone
 from enum import StrEnum
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+logger = logging.getLogger(__name__)
 
 
 class Modele(BaseModel):
@@ -242,68 +247,89 @@ class ModificationType(StrEnum):
     AJOUTER = "ajouter"
 
 
+def _nettoyer(data: dict[str, Any], champ: str, raison: str, contexte: str) -> None:
+    """Reset an LLM field to None and log what was normalized and why."""
+    logger.warning("Sortie LLM normalisee (%s): champ '%s' nettoye, %s.", contexte, champ, raison)
+    data[champ] = None
+
+
 class ModificationSeance(Modele):
-    """One explicit, narrowly-scoped session change proposed by the coach."""
+    """One narrowly-scoped session change proposed by the coach.
+
+    The schema is tolerant to imperfect LLM output: invalid or superfluous
+    fields are reset to None with a warning. Completeness per action is checked
+    by `champs_manquants`, before any plan or SQLite update.
+    """
 
     action: ModificationType
     date_seance: date | None = None
     nouvelle_date: date | None = None
     type_seance: TypeSeance | None = None
-    distance_km: float | None = Field(default=None, gt=0, allow_inf_nan=False)
-    description: str | None = Field(default=None, min_length=1, max_length=500)
+    distance_km: float | None = None
+    description: str | None = None
 
-    @model_validator(mode="after")
-    def valider_champs_action(self) -> "ModificationSeance":
-        """Require the fields specific to each operation."""
-        if self.action == ModificationType.DEPLACER:
-            if self.date_seance is None or self.nouvelle_date is None:
-                raise ValueError("Un deplacement exige une date source et une nouvelle date.")
-            if any(
-                valeur is not None
-                for valeur in (self.type_seance, self.distance_km, self.description)
-            ):
-                raise ValueError("Un deplacement ne peut modifier d'autres champs.")
-        elif self.action == ModificationType.ALLEGER:
-            if self.date_seance is None or self.distance_km is None:
-                raise ValueError("Un allegement exige une date et une distance cible.")
-            if any(
-                valeur is not None
-                for valeur in (self.nouvelle_date, self.type_seance, self.description)
-            ):
-                raise ValueError("Un allegement ne peut modifier d'autres champs.")
-        elif self.action == ModificationType.REMPLACER:
-            if (
-                self.date_seance is None
-                or self.type_seance is None
-                or self.distance_km is None
-                or self.description is None
-            ):
-                raise ValueError("Un remplacement exige une date et une seance complete.")
-            if self.nouvelle_date is not None:
-                raise ValueError("Un remplacement ne peut deplacer la seance.")
-        elif self.action == ModificationType.REPOS:
-            if self.date_seance is None:
-                raise ValueError("Un repos exige la date de la seance a retirer.")
-            if any(
-                valeur is not None
-                for valeur in (
-                    self.nouvelle_date,
-                    self.type_seance,
-                    self.distance_km,
-                    self.description,
+    @model_validator(mode="before")
+    @classmethod
+    def normaliser_sortie_llm(cls, data: Any) -> Any:
+        """Clean partial or superfluous fields instead of raising."""
+        if not isinstance(data, dict):
+            return data
+        data = dict(data)
+        contexte = f"modification {data.get('action')}"
+        for champ in ("date_seance", "nouvelle_date"):
+            valeur = data.get(champ)
+            if isinstance(valeur, str):
+                try:
+                    date.fromisoformat(valeur)
+                except ValueError:
+                    _nettoyer(data, champ, "date partielle ou invalide", contexte)
+        type_seance = data.get("type_seance")
+        if type_seance is not None and str(type_seance) not in {t.value for t in TypeSeance}:
+            _nettoyer(data, "type_seance", "type de seance inconnu", contexte)
+        distance = data.get("distance_km")
+        if distance is not None and (
+            isinstance(distance, bool)
+            or not isinstance(distance, int | float)
+            or not math.isfinite(distance)
+            or distance <= 0
+        ):
+            _nettoyer(data, "distance_km", "distance non positive ou invalide", contexte)
+        description = data.get("description")
+        if isinstance(description, str):
+            if not description.strip():
+                _nettoyer(data, "description", "description vide", contexte)
+            elif len(description) > 500:
+                logger.warning(
+                    "Sortie LLM normalisee (%s): champ 'description' tronque a 500 caracteres.",
+                    contexte,
                 )
-            ):
-                raise ValueError("Un repos ne peut contenir de seance de remplacement.")
-        elif self.action == ModificationType.AJOUTER:
-            if (
-                self.date_seance is not None
-                or self.nouvelle_date is None
-                or self.type_seance is None
-                or self.distance_km is None
-                or self.description is None
-            ):
-                raise ValueError("Un ajout exige une date et une seance complete.")
-        return self
+                data["description"] = description[:500]
+        interdits = _CHAMPS_SUPERFLUS.get(str(data.get("action")), ())
+        for champ in interdits:
+            if data.get(champ) is not None:
+                _nettoyer(data, champ, "champ inutile pour cette action", contexte)
+        return data
+
+    def champs_manquants(self) -> list[str]:
+        """Return fields required by the action but absent (business check)."""
+        requis = _CHAMPS_REQUIS[self.action]
+        return [champ for champ in requis if getattr(self, champ) is None]
+
+
+_CHAMPS_REQUIS: dict[ModificationType, tuple[str, ...]] = {
+    ModificationType.DEPLACER: ("date_seance", "nouvelle_date"),
+    ModificationType.ALLEGER: ("date_seance", "distance_km"),
+    ModificationType.REMPLACER: ("date_seance", "type_seance", "distance_km", "description"),
+    ModificationType.REPOS: ("date_seance",),
+    ModificationType.AJOUTER: ("nouvelle_date", "type_seance", "distance_km", "description"),
+}
+_CHAMPS_SUPERFLUS: dict[str, tuple[str, ...]] = {
+    "deplacer": ("type_seance", "distance_km", "description"),
+    "alleger": ("nouvelle_date", "type_seance", "description"),
+    "remplacer": ("nouvelle_date",),
+    "repos": ("nouvelle_date", "type_seance", "distance_km", "description"),
+    "ajouter": ("date_seance",),
+}
 
 
 class ChatIntent(StrEnum):
@@ -316,12 +342,16 @@ class ChatIntent(StrEnum):
 
 
 class PropositionChat(Modele):
-    """Structured LLM proposal; no plan is mutated before validation."""
+    """Structured LLM proposal; no plan is mutated before validation.
+
+    Contradictory or oversized fields are normalized with a warning; strict
+    business checks happen in app/agent.py before any write.
+    """
 
     intention: ChatIntent
-    reponse: str = Field(min_length=1, max_length=4000)
-    question_clarification: str | None = Field(default=None, max_length=1000)
-    modifications: list[ModificationSeance] = Field(default_factory=list, max_length=14)
+    reponse: str = ""
+    question_clarification: str | None = None
+    modifications: list[ModificationSeance] = Field(default_factory=list)
     profil_initial: ProfilBrouillon | None = Field(
         default=None,
         description=(
@@ -331,32 +361,66 @@ class PropositionChat(Modele):
         ),
     )
 
-    @model_validator(mode="after")
-    def valider_coherence_intention(self) -> "PropositionChat":
-        """Reject contradictory combinations of intent and proposed changes."""
-        if self.intention == ChatIntent.AJUSTEMENT:
-            if not self.modifications:
-                raise ValueError("Un ajustement doit inclure au moins une modification.")
-            if self.profil_initial is not None:
-                raise ValueError("Un ajustement ne peut pas definir de profil initial.")
-        elif self.modifications:
-            raise ValueError("Seule une intention d'ajustement peut modifier le plan.")
-        if (
-            self.intention != ChatIntent.CREATION_PLAN
-            and self.profil_initial is not None
-        ):
-            raise ValueError("Seule la creation d'un plan accepte un profil initial.")
-        if (
-            self.intention == ChatIntent.CLARIFICATION
-            and not self.question_clarification
-        ):
-            raise ValueError("Une clarification doit poser une question.")
-        if (
-            self.intention == ChatIntent.CREATION_PLAN
-            and self.question_clarification is not None
-        ):
-            raise ValueError("Une creation de plan ne peut pas demander de clarification.")
-        return self
+    @model_validator(mode="before")
+    @classmethod
+    def normaliser_sortie_llm(cls, data: Any) -> Any:
+        """Reset contradictory/oversized fields instead of raising."""
+        if not isinstance(data, dict):
+            return data
+        data = dict(data)
+        intention = str(data.get("intention"))
+        contexte = f"proposition {intention}"
+        reponse = data.get("reponse")
+        if not isinstance(reponse, str) or not reponse.strip():
+            logger.warning("Sortie LLM normalisee (%s): 'reponse' vide, texte par defaut.", contexte)
+            data["reponse"] = "Je n'ai pas de reponse supplementaire."
+        elif len(reponse) > 4000:
+            logger.warning("Sortie LLM normalisee (%s): 'reponse' tronquee a 4000.", contexte)
+            data["reponse"] = reponse[:4000]
+        question = data.get("question_clarification")
+        if isinstance(question, str):
+            if not question.strip():
+                _nettoyer(data, "question_clarification", "question vide", contexte)
+            elif len(question) > 1000:
+                logger.warning(
+                    "Sortie LLM normalisee (%s): 'question_clarification' tronquee a 1000.",
+                    contexte,
+                )
+                data["question_clarification"] = question[:1000]
+        if intention == ChatIntent.CLARIFICATION and not data.get("question_clarification"):
+            logger.warning(
+                "Sortie LLM normalisee (%s): 'question_clarification' absente, "
+                "reutilisation de la reponse.",
+                contexte,
+            )
+            data["question_clarification"] = data["reponse"]
+        if intention == ChatIntent.CREATION_PLAN and data.get("question_clarification"):
+            _nettoyer(
+                data,
+                "question_clarification",
+                "la creation de plan ne pose pas de question; les infos manquantes "
+                "sont detectees en Python",
+                contexte,
+            )
+        if intention != ChatIntent.CREATION_PLAN and data.get("profil_initial") is not None:
+            _nettoyer(data, "profil_initial", "profil reserve a la creation de plan", contexte)
+        modifications = data.get("modifications")
+        if modifications and intention != ChatIntent.AJUSTEMENT:
+            logger.warning(
+                "Sortie LLM normalisee (%s): 'modifications' videes, reservees "
+                "a un ajustement.",
+                contexte,
+            )
+            data["modifications"] = []
+        elif isinstance(modifications, list) and len(modifications) > 14:
+            logger.warning(
+                "Sortie LLM normalisee (%s): 'modifications' limitees aux 14 premieres.",
+                contexte,
+            )
+            data["modifications"] = modifications[:14]
+        elif modifications is None:
+            data["modifications"] = []
+        return data
 
 
 class ChatMessage(Modele):

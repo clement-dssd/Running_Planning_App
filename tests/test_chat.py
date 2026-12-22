@@ -178,13 +178,14 @@ def test_invalid_structured_proposal_does_not_mutate_input_plan() -> None:
             modifications=[],
         )
 
-    with pytest.raises(ValueError):
-        executer_chat(
-            state,
-            ChatRequest(message="Change mes séances."),
-            structured_caller=invalid_caller,
-        )
+    result = executer_chat(
+        state,
+        ChatRequest(message="Change mes séances."),
+        structured_caller=invalid_caller,
+    )
 
+    assert result.response.plan_updated is False
+    assert result.response.clarification_needed is True
     assert state.plan == original
 
 
@@ -554,8 +555,9 @@ def test_invalid_proposal_does_not_write_messages_or_update_plan(tmp_path) -> No
         response = client.post("/chat", json={"message": "Change le plan."})
         history = client.get("/chat/history").json()
 
-    assert response.status_code == 422
-    assert history["messages"] == []
+    assert response.status_code == 200
+    assert response.json()["plan_updated"] is False
+    assert len(history["messages"]) == 2
     assert storage.get_plan() == original
     storage.close()
 
@@ -567,3 +569,105 @@ def test_chat_history_endpoint_validates_limit(tmp_path) -> None:
 
     assert response.status_code == 422
     storage.close()
+
+
+def test_imperfect_llm_output_is_normalized_with_warnings(caplog) -> None:
+    caplog.set_level("WARNING")
+
+    proposition = PropositionChat.model_validate(
+        {
+            "intention": "ajustement",
+            "reponse": "OK",
+            "question_clarification": "",
+            "profil_initial": {"objectif": None},
+            "modifications": [
+                {
+                    "action": "repos",
+                    "date_seance": "2026-01-14",
+                    "type_seance": "footing",
+                    "distance_km": 0,
+                    "description": "",
+                    "nouvelle_date": None,
+                },
+                {"action": "deplacer", "date_seance": "2026-01", "nouvelle_date": None},
+            ],
+        }
+    )
+
+    repos, deplacement = proposition.modifications
+    assert proposition.question_clarification is None
+    assert repos.type_seance is None and repos.distance_km is None
+    assert repos.description is None and repos.champs_manquants() == []
+    assert deplacement.date_seance is None
+    assert deplacement.champs_manquants() == ["date_seance", "nouvelle_date"]
+    assert "champ 'type_seance' nettoye" in caplog.text
+    assert "champ 'date_seance' nettoye" in caplog.text
+
+
+def test_contradictory_llm_proposals_are_normalized() -> None:
+    clarification = PropositionChat.model_validate(
+        {
+            "intention": "clarification",
+            "reponse": "Précise.",
+            "modifications": [{"action": "repos", "date_seance": "2026-01-14"}],
+            "profil_initial": {"vma_kmh": 15},
+        }
+    )
+    creation = PropositionChat.model_validate(
+        {"intention": "creation_plan", "reponse": "Je crée.", "question_clarification": "?"}
+    )
+
+    assert clarification.modifications == [] and clarification.profil_initial is None
+    assert clarification.question_clarification == "Précise."
+    assert creation.question_clarification is None
+
+
+def test_incomplete_modification_does_not_touch_plan() -> None:
+    state = _state()
+    original = state.plan.model_copy(deep=True)
+    proposition = PropositionChat(
+        intention=ChatIntent.AJUSTEMENT,
+        reponse="Je remplace.",
+        modifications=[
+            ModificationSeance(action=ModificationType.ALLEGER, date_seance=date(2026, 1, 14))
+        ],
+    )
+
+    result = executer_chat(
+        state,
+        ChatRequest(message="Allège."),
+        structured_caller=lambda schema, prompt: proposition,
+    )
+
+    assert result.response.plan_updated is False
+    assert state.plan == original
+
+
+def test_llm_parsing_failure_is_logged_and_degrades_cleanly(caplog) -> None:
+    state = _state()
+
+    def failing_caller(schema: type[BaseModel], prompt: str) -> BaseModel:
+        PropositionChat.model_validate({"intention": "inconnue"})
+        raise AssertionError("unreachable")
+
+    result = executer_chat(
+        state,
+        ChatRequest(message="Décale ma séance de mercredi."),
+        structured_caller=failing_caller,
+    )
+
+    assert result.response.plan_updated is False
+    assert "reformuler" in result.response.coach_message
+    assert any(
+        "Echec de l'appel LLM" in r.message and r.exc_info for r in caplog.records
+    )
+
+
+def test_python_bugs_are_not_masked_by_llm_safety_net() -> None:
+    def buggy_caller(schema: type[BaseModel], prompt: str) -> BaseModel:
+        raise KeyError("bug")
+
+    with pytest.raises(KeyError):
+        executer_chat(
+            _state(), ChatRequest(message="Question."), structured_caller=buggy_caller
+        )
