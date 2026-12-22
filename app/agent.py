@@ -1,5 +1,7 @@
 """LangGraph workflow for creating and adapting running plans."""
 
+import json
+import logging
 import math
 import os
 import re
@@ -8,6 +10,8 @@ from datetime import date, timedelta
 from enum import StrEnum
 from typing import Literal, TypedDict
 
+import httpx
+from langchain_core.exceptions import OutputParserException
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import Runnable
@@ -50,6 +54,8 @@ from app.tools.running_calc import (
     verifier_progression_volume,
     verifier_recuperation,
 )
+
+logger = logging.getLogger(__name__)
 
 StructuredCaller = Callable[[type[BaseModel], str], BaseModel]
 _JOURS_PYTHON = {
@@ -691,6 +697,12 @@ def appliquer_modifications_chat(
     zones = _calculer_zones_profil(plan.profil)
 
     for modification in modifications:
+        manquants = modification.champs_manquants()
+        if manquants:
+            raise ValueError(
+                f"Modification '{modification.action}' incomplete: "
+                f"{', '.join(manquants)} manquant(s)."
+            )
         cible_date = modification.date_seance
         if cible_date is not None:
             if cible_date in modifications_cibles:
@@ -837,6 +849,45 @@ def appliquer_modifications_chat(
     return validated_plan, current_week, modified_sessions, "; ".join(descriptions)
 
 
+_ERREURS_LLM: tuple[type[BaseException], ...] = (
+    ValidationError,
+    OutputParserException,
+    json.JSONDecodeError,
+    httpx.HTTPError,
+    OSError,
+)
+try:
+    from google.api_core.exceptions import GoogleAPIError
+
+    _ERREURS_LLM += (GoogleAPIError,)
+except ImportError:  # pragma: no cover - optional provider dependency
+    pass
+
+
+def _proposer_via_llm(
+    call_structured: "StructuredCaller",
+    prompt: str,
+    message: str,
+) -> PropositionChat:
+    """Call the LLM and parse its proposal; degrade to a clarification on failure."""
+    try:
+        return PropositionChat.model_validate(call_structured(PropositionChat, prompt))
+    except _ERREURS_LLM:
+        logger.exception(
+            "Echec de l'appel LLM ou du parsing de PropositionChat "
+            "(message utilisateur tronque: %r).",
+            message[:200],
+        )
+        return PropositionChat(
+            intention=ChatIntent.CLARIFICATION,
+            reponse=(
+                "Je n'ai pas pu traiter ta demande correctement; ton plan n'a "
+                "pas ete modifie."
+            ),
+            question_clarification="Peux-tu reformuler ta demande en la precisant ?",
+        )
+
+
 def executer_chat(
     state: AgentState,
     message: ChatRequest,
@@ -871,9 +922,7 @@ def executer_chat(
                 current.message,
                 current.historique,
             )
-            proposal = PropositionChat.model_validate(
-                call_structured(PropositionChat, prompt)
-            )
+            proposal = _proposer_via_llm(call_structured, prompt, current.message.message)
         if current.agent_state.plan is None and proposal.intention == ChatIntent.AJUSTEMENT:
             proposal = PropositionChat(
                 intention=ChatIntent.CLARIFICATION,
