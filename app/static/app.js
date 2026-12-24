@@ -16,9 +16,30 @@ const coachIcon = `
     <path d="m10.7 11.7 1.4-2.4 2.1 2.9 2.3.7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
   </svg>`;
 
-function scrollToLatest() {
-  conversation.scrollTop = conversation.scrollHeight;
+const bottomThresholdPx = 100;
+const scrollBottomButton = document.querySelector("#scroll-bottom");
+let stickToBottom = true;
+
+function updateScrollState() {
+  const distance = conversation.scrollHeight - conversation.scrollTop - conversation.clientHeight;
+  stickToBottom = distance <= bottomThresholdPx;
+  scrollBottomButton.hidden = stickToBottom;
 }
+
+function scrollToLatest(force = false) {
+  if (force || stickToBottom) {
+    conversation.scrollTop = conversation.scrollHeight;
+    stickToBottom = true;
+    scrollBottomButton.hidden = true;
+  } else {
+    updateScrollState();
+  }
+}
+
+conversation.addEventListener("scroll", updateScrollState, { passive: true });
+scrollBottomButton.addEventListener("click", () => {
+  conversation.scrollTo({ top: conversation.scrollHeight, behavior: "smooth" });
+});
 
 function appendMessage(role, content, updateSummary = "") {
   const row = document.createElement("article");
@@ -50,7 +71,7 @@ function appendMessage(role, content, updateSummary = "") {
 
   row.append(bubble);
   conversationContent.append(row);
-  scrollToLatest();
+  scrollToLatest(role === "user");
 }
 
 function appendNotice(message, isError = false) {
