@@ -8,7 +8,7 @@ const sendButton = document.querySelector("#send-button");
 const desktopWeek = document.querySelector("#desktop-week");
 const mobileWeek = document.querySelector("#mobile-week");
 const mobileWeekSummary = document.querySelector("#mobile-week-summary");
-const requestTimeoutMs = 45000;
+const requestTimeoutMs = 600000;
 
 const coachIcon = `
   <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">

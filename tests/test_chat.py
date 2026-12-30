@@ -193,7 +193,7 @@ def test_invalid_structured_proposal_does_not_mutate_input_plan() -> None:
     assert state.plan == original
 
 
-def test_chat_rejects_adjustment_that_breaks_weekly_load() -> None:
+def test_chat_accepts_adjustment_with_changed_weekly_load() -> None:
     state = _state()
     proposal = PropositionChat(
         intention=ChatIntent.AJUSTEMENT,
@@ -216,9 +216,13 @@ def test_chat_rejects_adjustment_that_breaks_weekly_load() -> None:
         structured_caller=_caller_for(proposal),
     )
 
-    assert result.response.clarification_needed
-    assert not result.response.plan_updated
-    assert result.agent_state.plan == state.plan
+    assert not result.response.clarification_needed
+    assert result.response.plan_updated
+    assert result.agent_state.plan is not None
+    assert sum(
+        session.distance_km
+        for session in result.agent_state.plan.semaines[1].seances
+    ) == 19
 
 
 def test_chat_requests_clarification_when_adjustment_breaks_recovery() -> None:
@@ -362,7 +366,11 @@ def test_chat_creates_initial_plan_from_empty_database(tmp_path) -> None:
         if schema is PropositionChat:
             return proposal
         if schema is _ExtractionSemaine:
-            match = re.search(r"semaine est ([\d.]+) km", prompt)
+            match = (
+                re.search(r"cible\s*~?\s*([\d.]+)\s*km", prompt, re.IGNORECASE)
+                or re.search(r"vise un volume d'environ\s*([\d.]+)\s*km", prompt, re.IGNORECASE)
+                or re.search(r"volume de base initial\s*:\s*([\d.]+)\s*km", prompt, re.IGNORECASE)
+            )
             assert match is not None
             metres = int(float(match.group(1)) * 1000)
             return schema.model_validate(

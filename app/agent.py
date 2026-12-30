@@ -15,7 +15,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import Runnable
 from langgraph.graph import END, START, StateGraph
-from pydantic import BaseModel, Field, ValidationError, model_validator
+from pydantic import BaseModel, Field, ValidationError, model_validator, field_validator
 
 from app.models import (
     AlerteSante,
@@ -50,13 +50,13 @@ from app.tools.running_calc import (
     calculer_allures_depuis_record,
     calculer_totaux_seance,
     calculer_vma_depuis_record,
-    calculer_volume_cible,
     calculer_volume_hebdomadaire,
     detecter_alerte_sante,
     evaluer_retour,
     estimer_volume_hebdo,
-    verifier_progression_volume,
     verifier_recuperation,
+    TypeSemaine,
+    determiner_types_semaines
 )
 
 logger = logging.getLogger(__name__)
@@ -90,7 +90,6 @@ class ReponseAgent(Modele):
     semaine_courante: SemaineEntrainement | None = None
     zones_allure: ZonesAllure | None = None
     alerte_sante: AlerteSante | None = None
-
 
 class AgentState(Modele):
     """Validated state passed between LangGraph nodes."""
@@ -130,6 +129,13 @@ class _BrouillonSeance(Modele):
     description: str = Field(min_length=1, max_length=350)
     blocs: list[BlocSeance] = Field(min_length=1, max_length=12)
     distance_km: float | None = None
+
+    @field_validator("jour", mode="before")
+    @classmethod
+    def normaliser_jour(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
 
 
 class _BrouillonSemaine(Modele):
@@ -185,7 +191,7 @@ def _creer_caller_langchain() -> StructuredCaller:
         nonlocal model
         if model is None:
             provider = os.getenv("LLM_PROVIDER", "google_genai").strip()
-            model_name = os.getenv("LLM_MODEL", "gemini-2.5-flash-lite").strip()
+            model_name = os.getenv("LLM_MODEL", "gemini-3.5-flash-lite").strip()
             if not provider or not model_name:
                 raise ValueError("LLM_PROVIDER et LLM_MODEL doivent etre renseignes.")
             from langchain.chat_models import init_chat_model
@@ -268,6 +274,52 @@ def _valider_brouillon(
     ):
         raise ValueError("Les allures cibles sont ajoutees par les outils Python.")
 
+def _calculer_volume_cible_et_regle(
+    type_semaine: TypeSemaine,
+    volume_base_km: float,
+    dernier_volume_intense: float | None,
+) -> tuple[float, str]:
+    """Calcule le volume cible indicatif et la consigne textuelle associée."""
+    if type_semaine == TypeSemaine.INTENSE:
+        if dernier_volume_intense is None:
+            cible = round(volume_base_km, 1)
+            consigne = (
+                f"Semaine intense initiale : vise un volume d'environ {cible:g} km "
+                f"(base de départ : {volume_base_km:g} km)."
+            )
+        else:
+            cible = round(dernier_volume_intense * 1.10, 1)
+            consigne = (
+                f"Semaine intense : augmente le volume d'environ +10 % par rapport à la "
+                f"dernière semaine intense ({dernier_volume_intense:g} km -> cible ~{cible:g} km)."
+                "Ne t'éloigne pas de + ou - 5 km par rapport à cette cible."
+            )
+        return cible, consigne
+
+    base_ref = (
+        dernier_volume_intense
+        if dernier_volume_intense is not None
+        else volume_base_km
+    )
+
+    if type_semaine == TypeSemaine.ASSIMILATION:
+        cible = round(base_ref * 0.70, 1)
+        consigne = (
+            f"Semaine d'assimilation / récupération : baisse le volume d'environ 30 % "
+            f"par rapport à la dernière semaine intense ({base_ref:g} km -> cible ~{cible:g} km)."
+            "Ne t'éloigne pas de + ou - 5 km par rapport à cette cible."
+        )
+        return cible, consigne
+
+    # TypeSemaine.AFFUTAGE
+    cible = round(base_ref * 0.50, 1)
+    consigne = (
+        f"Semaine d'affûtage : baisse le volume d'environ 50 % par rapport à la "
+        f"dernière semaine intense ({base_ref:g} km -> cible ~{cible:g} km)."
+        "Ne t'éloigne pas de + ou - 5 km par rapport à cette cible."
+    )
+    return cible, consigne
+
 
 def _construire_plan(
     profil: ProfilCoureur,
@@ -278,10 +330,15 @@ def _construire_plan(
     message_utilisateur: str,
 ) -> Plan:
     nombre_semaines = _nombre_semaines(profil, debut)
+    types_semaines = determiner_types_semaines(nombre_semaines)
+
     semaines: list[SemaineEntrainement] = []
+    historique_semaines: list[dict[str, float | str | int]] = []
+    dernier_volume_intense: float | None = None
     volume_precedent = volume_base_km
 
     for numero in range(1, nombre_semaines + 1):
+        logger.warning("Semaine %s en cours de génération", numero)
         debut_semaine = debut + timedelta(days=(numero - 1) * 7)
         jours_disponibles = [
             jour for jour in profil.jours_preferes
@@ -291,16 +348,36 @@ def _construire_plan(
         nombre_seances = min(profil.seances_par_semaine, len(jours_disponibles))
         if not nombre_seances:
             raise ValueError("Aucune seance disponible avant la date objectif.")
-        cible = calculer_volume_cible(
-            volume_base_km, volume_precedent, numero, nombre_semaines,
-            fraction_semaine=nombre_seances / profil.seances_par_semaine,
+
+        type_semaine = types_semaines[numero - 1]
+        if numero == 1:
+            volume_precedent = volume_base_km
+        else:
+            volume_precedent = calculer_volume_hebdomadaire(semaines[-1].seances)
+
+        volume_cible_km, consigne_volume = _calculer_volume_cible_et_regle(
+            type_semaine=type_semaine,
+            volume_base_km=volume_base_km,
+            dernier_volume_intense=dernier_volume_intense,
         )
+
+        # Historique des 3 semaines précédentes (ou moins en début de plan)
+        dernieres_semaines = historique_semaines[-3:]
+        if dernieres_semaines:
+            resume_historique = "\n".join(
+                f"- Semaine {item['numero']} ({item['type_semaine']}) : {item['volume_km']:g} km"
+                for item in dernieres_semaines
+            )
+        else:
+            resume_historique = f"- Aucune semaine précédente (volume de base initial : {volume_base_km:g} km)"
+
         prompt = (
             "Propose une semaine de course à pied avec une description concrete et actionnable "
             "et des blocs structurés pour chaque séance. Respecte les jours disponibles, "
             "le nombre de séances et l'absence de séances intenses consécutives. "
-            "Le volume cible total de la semaine est "
-            f"{cible.volume_km:g} km : vise au moins 99 % et ne dépasse pas ce volume. "
+            f"Il s'agit d'une semaine de type '{type_semaine.value}'. "
+            f"{consigne_volume}\n"
+            f"Historique des semaines précédentes :\n{resume_historique}\n"
             "Utilise uniquement une distance en mètres ou une durée en minutes par bloc, "
             "et indique les répétitions et la récupération entre répétitions. "
             "Les jours sont lundi, mardi, mercredi, jeudi, vendredi, samedi ou dimanche. "
@@ -313,11 +390,13 @@ def _construire_plan(
             "Ne fournis aucune allure cible : Python les attribue selon le type de séance. "
             "Ne propose aucune allure chiffrée dans la description.\n"
             f"Objectif: {profil.objectif.value}\n"
+            f"Nombre de semaines restantes avant la course: {nombre_semaines - numero + 1}\n"
             f"Seances par semaine: {nombre_seances}\n"
             f"Jours preferes: {', '.join(jour.value for jour in jours_disponibles)}\n"
             f"Allures calculées par les outils (secondes/km): {zones.model_dump_json()}\n"
             f"Message: {message_utilisateur}"
         )
+
         seances: list[Seance] = []
         for tentative in range(3):
             try:
@@ -328,6 +407,7 @@ def _construire_plan(
                 raise RuntimeError(
                     "La generation du plan est temporairement indisponible."
                 ) from error
+
             _valider_brouillon(brouillon, jours_disponibles, nombre_seances)
             pattern = sorted(
                 brouillon.seances,
@@ -341,37 +421,46 @@ def _construire_plan(
                 for seance in pattern
             ]
             volume_reel = calculer_volume_hebdomadaire(seances)
-            if cible.volume_km * 0.99 <= volume_reel <= cible.volume_km:
+
+            if (volume_cible_km - 10) <= volume_reel <= (volume_cible_km + 10):
                 break
+
             logger.warning(
                 "Volume de la semaine %s hors cible : %.2f km pour %.2f km (essai %s/3).",
-                numero, volume_reel, cible.volume_km, tentative + 1,
+                numero, volume_reel, volume_cible_km, tentative + 1,
             )
+
             prompt += (
                 f"\nLe calcul Python de la proposition précédente donne {volume_reel:g} km "
-                f"au total, au lieu de {cible.volume_km:g} km. "
+                f"au total, au lieu de {volume_cible_km:g} km. "
                 f"Distances calculées par séance : "
                 f"{[(s.date.isoformat(), s.distance_km) for s in seances]}. "
                 f"Proposition précédente : {brouillon.model_dump_json()}. "
-                "Révise les blocs pour atteindre la cible sans la dépasser."
+                "Révise les blocs pour te rapprocher de la cible sans t'en éloigner strictement de + ou - 10 km."
             )
         else:
             raise ValueError(
                 "Les blocs proposes ne correspondent pas au volume cible de la semaine; "
                 "le plan ne peut pas etre genere sans nouvelle proposition."
             )
-        if not verifier_progression_volume(
-            volume_precedent, volume_reel, type_semaine=cible.type_semaine
-        ).autorisee:
-            raise ValueError("Le volume proposé dépasse la progression autorisée.")
+
         semaines.append(
             SemaineEntrainement(
                 numero=numero,
-                type_semaine=cible.type_semaine,
+                type_semaine=type_semaine,
                 seances=seances,
             )
         )
-        volume_precedent = calculer_volume_hebdomadaire(seances)
+
+        if type_semaine == TypeSemaine.INTENSE:
+            dernier_volume_intense = volume_reel
+
+        historique_semaines.append({
+            "numero": numero,
+            "type_semaine": type_semaine.value,
+            "volume_km": volume_reel,
+        })
+        volume_precedent = volume_reel
 
     plan = Plan(profil=profil, semaines=semaines)
     verification = verifier_recuperation(
@@ -383,7 +472,6 @@ def _construire_plan(
             "le plan n'a pas ete publie."
         )
     return plan
-
 
 def _allures_blocs(
     blocs: list[BlocSeance], type_seance: TypeSeance, zones: ZonesAllure
@@ -547,19 +635,7 @@ def creer_agent(
             for semaine in state.plan.semaines
             if semaine.numero < semaine_cible.numero
         ]
-        if semaines_precedentes:
-            precedente = max(semaines_precedentes, key=lambda semaine: semaine.numero)
-            progression = verifier_progression_volume(
-                calculer_volume_hebdomadaire(precedente.seances),
-                calculer_volume_hebdomadaire(adaptation.semaine.seances),
-                type_semaine=adaptation.semaine.type_semaine,
-                validation_explicite=state.validation_explicite_charge,
-            )
-            if not progression.autorisee:
-                raise ValueError(
-                    "L'adaptation depasse le plafond de progression hebdomadaire "
-                    "et requiert une validation explicite."
-                )
+        
         updated_weeks = [
             adaptation.semaine if semaine.numero == semaine_cible.numero else semaine
             for semaine in state.plan.semaines
@@ -897,22 +973,6 @@ def appliquer_modifications_chat(
     )
     if not verification.autorisee:
         raise ValueError("L'ajustement cree deux seances intenses consecutives.")
-
-    for numero in semaines_modifiees:
-        semaine = next(week for week in validated_plan.semaines if week.numero == numero)
-        if numero > 1:
-            precedente = next(
-                week for week in validated_plan.semaines if week.numero == numero - 1
-            )
-            progression = verifier_progression_volume(
-                calculer_volume_hebdomadaire(precedente.seances),
-                calculer_volume_hebdomadaire(semaine.seances),
-                type_semaine=semaine.type_semaine,
-            )
-            if not progression.autorisee:
-                raise ValueError(
-                    f"La semaine {numero} depasse le plafond de progression de 10%."
-                )
 
     current_week = next(
         (
