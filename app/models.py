@@ -87,7 +87,6 @@ class ProfilCoureur(Modele):
     @model_validator(mode="after")
     def valider_base_et_echeance(self) -> "ProfilCoureur":
         """Require one fitness baseline and one goal timeframe."""
-        ##En l'état je trouve que le fait de fournir ou une VMA ou un record récent est un peu nul (faudrait qu'il sache le gérer lui même si l'user lui passe les 2)
         if (self.vma_kmh is None) == (self.record_recent is None):
             raise ValueError("Fournir une VMA ou un record recent, mais pas les deux.")
         if (self.date_objectif is None) == (self.nombre_semaines is None):
