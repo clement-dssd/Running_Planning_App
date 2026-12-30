@@ -76,18 +76,24 @@ def _brouillon(volume: float = 18) -> _BrouillonSemaine:
 def _caller(schema: type[BaseModel], prompt: str) -> BaseModel:
     assert "description concrete et actionnable" in prompt
     if schema is _ExtractionSemaine:
-        match = re.search(r"semaine est ([\d.]+) km", prompt)
-        assert match is not None
+        match = (
+            re.search(r"cible\s*~?\s*([\d.]+)\s*km", prompt, re.IGNORECASE)
+            or re.search(r"vise un volume d'environ\s*([\d.]+)\s*km", prompt, re.IGNORECASE)
+            or re.search(r"volume de base initial\s*:\s*([\d.]+)\s*km", prompt, re.IGNORECASE)
+        )
+        assert match is not None, f"Volume cible introuvable dans le prompt:\n{prompt}"
+        volume_km = float(match.group(1))
+
         if "Seances par semaine: 1" in prompt:
             return _BrouillonSemaine(seances=[
                 _BrouillonSeance(
                     jour=JourSemaine.LUNDI, type_seance=TypeSeance.FOOTING,
                     description="Footing", blocs=[
-                        BlocSeance(role="corps", distance_m=int(float(match.group(1)) * 1000))
+                        BlocSeance(role="corps", distance_m=int(volume_km * 1000))
                     ],
                 )
             ])
-        return _brouillon(float(match.group(1)))
+        return _brouillon(volume_km)
     raise AssertionError(f"Schema inattendu: {schema.__name__}")
 
 
@@ -111,7 +117,12 @@ def test_agent_genere_plan_et_calcule_distances_et_allures() -> None:
     assert all("/km" in session.description for session in result.semaine_courante.seances)
     assert all("s/km" not in session.description for session in result.semaine_courante.seances)
     assert all(session.blocs for session in result.semaine_courante.seances)
-    assert result.plan.semaines[3].type_semaine == TypeSemaine.AFFUTAGE
+    assert [week.type_semaine for week in result.plan.semaines] == [
+        TypeSemaine.INTENSE,
+        TypeSemaine.INTENSE,
+        TypeSemaine.AFFUTAGE,
+        TypeSemaine.AFFUTAGE,
+    ]
 
 
 def test_generation_schema_leger_et_calculs_python(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -185,7 +196,7 @@ def test_agent_calcule_les_allures_depuis_un_record() -> None:
     assert result.reponse.zones_allure.vma.allure_min_sec_km == 277
 
 
-def test_agent_utilise_volume_actuel_et_progresse_sans_saut() -> None:
+def test_agent_utilise_volume_actuel_et_applique_les_cycles_de_charge() -> None:
     profil = _profil().model_copy(update={
         "volume_actuel_km": 55,
         "nombre_semaines": 8,
@@ -204,9 +215,29 @@ def test_agent_utilise_volume_actuel_et_progresse_sans_saut() -> None:
     assert "70–90 km/semaine" in result.reponse.message
     volumes = [round(sum(s.distance_km for s in w.seances), 2) for w in result.plan.semaines]
     assert volumes[0] == 55
-    assert volumes[3] == pytest.approx(volumes[2] * 0.8, abs=0.02)
-    for index in (1, 2, 4, 5):
-        assert 1.08 <= volumes[index] / volumes[index - 1] <= 1.10
+    assert [week.type_semaine for week in result.plan.semaines] == [
+        TypeSemaine.INTENSE,
+        TypeSemaine.INTENSE,
+        TypeSemaine.INTENSE,
+        TypeSemaine.ASSIMILATION,
+        TypeSemaine.INTENSE,
+        TypeSemaine.INTENSE,
+        TypeSemaine.AFFUTAGE,
+        TypeSemaine.AFFUTAGE,
+    ]
+
+    dernier_volume_intense = None
+    for week, volume in zip(result.plan.semaines, volumes):
+        if week.type_semaine == TypeSemaine.INTENSE:
+            cible = 55 if dernier_volume_intense is None else dernier_volume_intense * 1.1
+            assert abs(volume - cible) <= 10
+            dernier_volume_intense = volume
+        elif week.type_semaine == TypeSemaine.ASSIMILATION:
+            assert dernier_volume_intense is not None
+            assert abs(volume - dernier_volume_intense * 0.7) <= 10
+        else:
+            assert dernier_volume_intense is not None
+            assert abs(volume - dernier_volume_intense * 0.5) <= 10
 
 
 def test_agent_signale_volume_actuel_faible_sans_l_augmenter() -> None:
@@ -219,20 +250,20 @@ def test_agent_signale_volume_actuel_faible_sans_l_augmenter() -> None:
     assert sum(s.distance_km for s in result.semaine_courante.seances) == 15
 
 
-def test_agent_ignore_distance_approximation_llm_et_refuse_depassement() -> None:
+def test_agent_ignore_distance_approximation_llm_et_accepte_ecart_autorise() -> None:
     def caller(schema: type[BaseModel], prompt: str) -> BaseModel:
         brouillon = _brouillon(18)
         brouillon.seances[0].distance_km = 2.7
         return brouillon
 
-    state = AgentState(profil=_profil(), date_debut=date(2026, 1, 5), volume_base_hebdomadaire_km=18)
-    # La seconde semaine reçoit une cible différente ; une proposition inchangée est refusée.
-    with pytest.raises(ValueError, match="volume cible"):
-        creer_agent(caller).invoke(state.model_dump())
-    one_week = state.model_copy(update={"profil": _profil().model_copy(update={"nombre_semaines": 1})})
-    result = AgentState.model_validate(creer_agent(caller).invoke(one_week.model_dump()))
+    state = AgentState(
+        profil=_profil().model_copy(update={"nombre_semaines": 1}),
+        date_debut=date(2026, 1, 5),
+        volume_base_hebdomadaire_km=18,
+    )
+    result = AgentState.model_validate(creer_agent(caller).invoke(state.model_dump()))
     assert result.semaine_courante is not None
-    assert result.semaine_courante.seances[0].distance_km == 6
+    assert sum(session.distance_km for session in result.semaine_courante.seances) == 18
 
 
 def test_agent_demande_correction_si_volume_hors_cible() -> None:
@@ -240,15 +271,15 @@ def test_agent_demande_correction_si_volume_hors_cible() -> None:
 
     def caller(schema: type[BaseModel], prompt: str) -> BaseModel:
         prompts.append(prompt)
-        return _brouillon(20 if len(prompts) == 1 else 18)
+        return _brouillon(20 if len(prompts) == 1 else 9)
 
     profil = _profil().model_copy(update={"nombre_semaines": 1})
     state = AgentState(profil=profil, date_debut=date(2026, 1, 5), volume_base_hebdomadaire_km=18)
     result = AgentState.model_validate(creer_agent(caller).invoke(state.model_dump()))
     assert len(prompts) == 2
-    assert "20 km au total, au lieu de 18 km" in prompts[1]
+    assert "20 km au total, au lieu de 9 km" in prompts[1]
     assert result.semaine_courante is not None
-    assert sum(s.distance_km for s in result.semaine_courante.seances) == 18
+    assert sum(s.distance_km for s in result.semaine_courante.seances) == 9
 
 
 def test_agent_adapte_seance_sautee_et_douleur_avec_garde_fou() -> None:
@@ -327,7 +358,7 @@ def test_agent_reduit_davantage_apres_deux_rpe_eleves() -> None:
     )
 
 
-def test_agent_n_accepte_un_saut_de_charge_qu_avec_validation_explicite() -> None:
+def test_agent_adapte_sans_validation_explicite_de_charge() -> None:
     initial = _creer_plan()
     assert initial.plan is not None
     semaine = initial.plan.semaines[1].model_copy(deep=True)
@@ -343,10 +374,6 @@ def test_agent_n_accepte_un_saut_de_charge_qu_avec_validation_explicite() -> Non
         rpe=5,
     )
 
-    with pytest.raises(ValueError, match="validation explicite"):
-        creer_agent(_caller).invoke(initial.model_dump())
-
-    initial.validation_explicite_charge = True
     result = AgentState.model_validate(creer_agent(_caller).invoke(initial.model_dump()))
 
     assert result.reponse is not None
@@ -413,7 +440,8 @@ def test_agent_planifie_avant_la_date_objectif() -> None:
     assert [session.date for session in result.plan.semaines[0].seances] == [
         date(2026, 1, 5)
     ]
-    assert sum(session.distance_km for session in result.plan.semaines[0].seances) == 6
+    assert result.plan.semaines[0].type_semaine == TypeSemaine.AFFUTAGE
+    assert sum(session.distance_km for session in result.plan.semaines[0].seances) == 9
 
 
 def test_agent_refuse_allures_cibles_proposees_par_le_llm() -> None:

@@ -4,13 +4,13 @@ from collections.abc import Sequence
 from datetime import timedelta
 from math import floor, isclose, isfinite
 import unicodedata
+from enum import StrEnum
 
 from app.models import (
     AlerteSante,
     BlocSeance,
     EstimationVolume,
     EvaluationRetour,
-    PlanificationVolume,
     PlageAllure,
     RecordRecent,
     RepartitionVolume,
@@ -24,7 +24,6 @@ from app.models import (
     TypeRecuperation,
     TypeSemaine,
     TotauxSeance,
-    VerificationProgression,
     VerificationRecuperation,
     ZonesAllure,
 )
@@ -34,7 +33,7 @@ _SEANCES_INTENSES = {
     TypeSeance.ALLURE_SPECIFIQUE,
 }
 _SEMAINES_ASSIMILEES = {
-    TypeSemaine.REPRISE,
+    TypeSemaine.INTENSE,
     TypeSemaine.AFFUTAGE,
     TypeSemaine.ASSIMILATION,
 }
@@ -195,59 +194,6 @@ def calculer_volume_hebdomadaire(seances: Sequence[Seance]) -> float:
     """Sum the planned distances for one training week."""
     return round(sum(seance.distance_km for seance in seances), 2)
 
-
-def calculer_volume_cible(
-    volume_base_km: float,
-    volume_precedent_km: float,
-    numero_semaine: int,
-    nombre_semaines: int,
-    fraction_semaine: float = 1,
-) -> PlanificationVolume:
-    """Set a gradual weekly target with periodic recovery and a final taper."""
-    volumes = (volume_base_km, volume_precedent_km)
-    if not all(isfinite(volume) and volume > 0 for volume in volumes):
-        raise ValueError("Les volumes de base et precedent doivent etre positifs.")
-    if not isfinite(fraction_semaine) or not 0 < fraction_semaine <= 1:
-        raise ValueError("La fraction de semaine doit etre comprise entre 0 et 1.")
-    if nombre_semaines < 1 or not 1 <= numero_semaine <= nombre_semaines:
-        raise ValueError("Le numero de semaine doit etre compris dans le plan.")
-
-    if numero_semaine == 1:
-        volume_cible = volume_base_km
-        type_semaine = TypeSemaine.STANDARD
-    elif nombre_semaines >= 2 and numero_semaine == nombre_semaines:
-        volume_cible = volume_precedent_km * 0.65
-        type_semaine = TypeSemaine.AFFUTAGE
-    elif nombre_semaines >= 3 and numero_semaine == nombre_semaines - 1:
-        volume_cible = volume_precedent_km * 0.8
-        type_semaine = TypeSemaine.AFFUTAGE
-    elif numero_semaine % 4 == 0:
-        volume_cible = volume_precedent_km * 0.8
-        type_semaine = TypeSemaine.ASSIMILATION
-    else:
-        volume_cible = volume_precedent_km * 1.1
-        type_semaine = TypeSemaine.STANDARD
-
-    volume_cible *= fraction_semaine
-    if volume_cible > volume_precedent_km and type_semaine == TypeSemaine.STANDARD:
-        plafond_km = floor(volume_precedent_km * 1.1 * 100 + 1e-9) / 100
-        volume_cible = min(round(volume_cible, 2), plafond_km)
-    else:
-        volume_cible = round(volume_cible, 2)
-    progression = verifier_progression_volume(
-        volume_precedent_km,
-        volume_cible,
-        type_semaine=type_semaine,
-    )
-    if not progression.autorisee:
-        raise ValueError("La progression de volume depasse le plafond autorise.")
-    return PlanificationVolume(
-        volume_km=round(volume_cible, 2),
-        type_semaine=type_semaine,
-        progression=progression,
-    )
-
-
 def repartir_volume(
     volume_km: float,
     types_seances: Sequence[TypeSeance],
@@ -268,44 +214,6 @@ def repartir_volume(
     if any(distance <= 0 for distance in distances):
         raise ValueError("Le volume est trop faible pour cette repartition.")
     return RepartitionVolume(distances_km=distances)
-
-
-def verifier_progression_volume(
-    volume_precedent_km: float,
-    volume_suivant_km: float,
-    *,
-    type_semaine: TypeSemaine = TypeSemaine.STANDARD,
-    validation_explicite: bool = False,
-) -> VerificationProgression:
-    """Require explicit approval for standard-week increases above 10%."""
-    if not all(
-        isfinite(volume) and volume >= 0
-        for volume in (volume_precedent_km, volume_suivant_km)
-    ):
-        raise ValueError("Les volumes doivent etre finis et positifs ou nuls.")
-
-    if volume_precedent_km == 0:
-        augmentation_pct = 0.0 if volume_suivant_km == 0 else None
-        depasse_plafond = volume_suivant_km > 0
-    else:
-        augmentation_pct = (
-            (volume_suivant_km - volume_precedent_km) / volume_precedent_km
-        ) * 100
-        plafond_km = volume_precedent_km * 1.1
-        depasse_plafond = volume_suivant_km > plafond_km and not isclose(
-            volume_suivant_km,
-            plafond_km,
-            abs_tol=1e-9,
-        )
-
-    validation_requise = (
-        depasse_plafond and type_semaine not in _SEMAINES_ASSIMILEES
-    )
-    return VerificationProgression(
-        autorisee=not validation_requise or validation_explicite,
-        augmentation_pct=augmentation_pct,
-        validation_requise=validation_requise and not validation_explicite,
-    )
 
 
 def verifier_recuperation(seances: Sequence[Seance]) -> VerificationRecuperation:
@@ -439,3 +347,38 @@ def _normaliser(texte: str) -> str:
     return " ".join(
         "".join(caractere for caractere in texte_sans_accents if not unicodedata.combining(caractere)).split()
     )
+
+
+def determiner_types_semaines(total_semaines: int) -> list[TypeSemaine]:
+    """Détermine le type de chaque semaine (index 0 à total_semaines - 1) :
+    1. Part du début avec un cycle de 3 semaines intenses puis 1 d'assimilation.
+    2. Force les 2 dernières semaines en affûtage.
+    3. Force les 2 semaines précédant l'affûtage en intense.
+    """
+    if total_semaines < 1:
+        raise ValueError("total_semaines doit être supérieur ou égal à 1.")
+
+    cycle_debut = [
+        TypeSemaine.INTENSE,
+        TypeSemaine.INTENSE,
+        TypeSemaine.INTENSE,
+        TypeSemaine.ASSIMILATION,
+    ]
+
+    # 1. Cycle de base en partant du début du plan
+    types: list[TypeSemaine] = [
+        cycle_debut[i % len(cycle_debut)] for i in range(total_semaines)
+    ]
+
+    # 2. Forcer les 2 dernières semaines en affûtage
+    nb_affutage = min(2, total_semaines)
+    debut_affutage = total_semaines - nb_affutage
+    for i in range(debut_affutage, total_semaines):
+        types[i] = TypeSemaine.AFFUTAGE
+
+    # 3. Forcer les 2 semaines précédant l'affûtage en intense
+    debut_pre_affutage = max(0, debut_affutage - 2)
+    for i in range(debut_pre_affutage, debut_affutage):
+        types[i] = TypeSemaine.INTENSE
+
+    return types

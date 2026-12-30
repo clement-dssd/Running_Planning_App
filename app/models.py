@@ -59,10 +59,9 @@ class StatutSeance(StrEnum):
 class TypeSemaine(StrEnum):
     """Training-cycle weeks with different load-progression behavior."""
 
-    STANDARD = "standard"
-    REPRISE = "reprise"
-    AFFUTAGE = "affutage"
+    INTENSE = "intense"
     ASSIMILATION = "assimilation"
+    AFFUTAGE = "affutage"
 
 
 class RecordRecent(Modele):
@@ -88,6 +87,7 @@ class ProfilCoureur(Modele):
     @model_validator(mode="after")
     def valider_base_et_echeance(self) -> "ProfilCoureur":
         """Require one fitness baseline and one goal timeframe."""
+        ##En l'état je trouve que le fait de fournir ou une VMA ou un record récent est un peu nul (faudrait qu'il sache le gérer lui même si l'user lui passe les 2)
         if (self.vma_kmh is None) == (self.record_recent is None):
             raise ValueError("Fournir une VMA ou un record recent, mais pas les deux.")
         if (self.date_objectif is None) == (self.nombre_semaines is None):
@@ -189,7 +189,7 @@ class SemaineEntrainement(Modele):
     """A week's sessions and its place in a training cycle."""
 
     numero: int = Field(ge=1)
-    type_semaine: TypeSemaine = TypeSemaine.STANDARD
+    type_semaine: TypeSemaine = TypeSemaine.INTENSE
     seances: list[Seance] = Field(default_factory=list)
 
 
@@ -217,6 +217,15 @@ class Plan(Modele):
     profil: ProfilCoureur
     semaines: list[SemaineEntrainement] = Field(min_length=1, max_length=52)
 
+    @model_validator(mode="after")
+    def synchroniser_types_semaines(self) -> "Plan":
+        from app.tools.running_calc import determiner_types_semaines
+        if self.semaines:
+            types = determiner_types_semaines(len(self.semaines))
+            for semaine, t in zip(self.semaines, types):
+                semaine.type_semaine = t
+        return self
+
 
 class PlageAllure(Modele):
     """Inclusive pace range in seconds per kilometer."""
@@ -232,15 +241,6 @@ class ZonesAllure(Modele):
     seuil: PlageAllure
     vma: PlageAllure
 
-
-class VerificationProgression(Modele):
-    """Result of the weekly-volume progression guard."""
-
-    autorisee: bool
-    augmentation_pct: float | None
-    validation_requise: bool
-
-
 class VerificationRecuperation(Modele):
     """Result of checking for intense sessions on consecutive days."""
 
@@ -254,15 +254,6 @@ class AlerteSante(Modele):
     signal_detecte: bool
     reduire_ou_arreter: bool
     consulter_professionnel: bool
-
-
-class PlanificationVolume(Modele):
-    """Target training load and the progression check for one week."""
-
-    volume_km: float = Field(gt=0, allow_inf_nan=False)
-    type_semaine: TypeSemaine
-    progression: VerificationProgression
-
 
 class RepartitionVolume(Modele):
     """Per-session distances bounded by a target weekly volume."""

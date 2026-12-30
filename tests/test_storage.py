@@ -38,7 +38,7 @@ def _plan() -> Plan:
     semaines = [
         SemaineEntrainement(
             numero=numero,
-            type_semaine=TypeSemaine.STANDARD,
+            type_semaine=TypeSemaine.INTENSE,
             seances=[
                 Seance(
                     date=date(2026, 1, 6 + 7 * (numero - 1)),

@@ -22,10 +22,10 @@ from app.tools.running_calc import (
     calculer_volume_hebdomadaire,
     calculer_vma_depuis_record,
     detecter_alerte_sante,
+    determiner_types_semaines,
     estimer_volume_hebdo,
     formater_allure_min_km,
     repartir_volume,
-    verifier_progression_volume,
     verifier_recuperation,
 )
 
@@ -116,34 +116,51 @@ def test_repartition_ne_depasse_pas_le_volume_cible() -> None:
     assert sum(repartition.distances_km) <= 19.99
 
 
-def test_progression_superieure_a_dix_pourcent_requiert_validation() -> None:
-    result = verifier_progression_volume(30, 34)
-
-    assert not result.autorisee
-    assert result.validation_requise
-    assert result.augmentation_pct == pytest.approx(13.333333)
-
-    approved = verifier_progression_volume(30, 34, validation_explicite=True)
-    assert approved.autorisee
-    assert not approved.validation_requise
-
-
-def test_progression_exactement_dix_pourcent_est_autorisee() -> None:
-    result = verifier_progression_volume(18, 19.8)
-
-    assert result.autorisee
-    assert not result.validation_requise
-
-
-def test_semaine_d_assimilation_exemptee_du_plafond() -> None:
-    result = verifier_progression_volume(
-        30,
-        34,
-        type_semaine=TypeSemaine.ASSIMILATION,
-    )
-
-    assert result.autorisee
-    assert not result.validation_requise
+@pytest.mark.parametrize(
+    ("total_semaines", "types_attendus"),
+    [
+        (1, [TypeSemaine.AFFUTAGE]),
+        (2, [TypeSemaine.AFFUTAGE, TypeSemaine.AFFUTAGE]),
+        (
+            3,
+            [TypeSemaine.INTENSE, TypeSemaine.AFFUTAGE, TypeSemaine.AFFUTAGE],
+        ),
+        (
+            4,
+            [
+                TypeSemaine.INTENSE,
+                TypeSemaine.INTENSE,
+                TypeSemaine.AFFUTAGE,
+                TypeSemaine.AFFUTAGE,
+            ],
+        ),
+        (
+            5,
+            [
+                TypeSemaine.INTENSE,
+                TypeSemaine.INTENSE,
+                TypeSemaine.INTENSE,
+                TypeSemaine.AFFUTAGE,
+                TypeSemaine.AFFUTAGE,
+            ],
+        ),
+        (8, [
+            TypeSemaine.INTENSE,
+            TypeSemaine.INTENSE,
+            TypeSemaine.INTENSE,
+            TypeSemaine.ASSIMILATION,
+            TypeSemaine.INTENSE,
+            TypeSemaine.INTENSE,
+            TypeSemaine.AFFUTAGE,
+            TypeSemaine.AFFUTAGE,
+        ]),
+    ],
+)
+def test_determiner_types_semaines_selon_cycle_et_affutage(
+    total_semaines: int,
+    types_attendus: list[TypeSemaine],
+) -> None:
+    assert determiner_types_semaines(total_semaines) == types_attendus
 
 
 def test_recuperation_refuse_deux_seances_intenses_consecutives() -> None:
